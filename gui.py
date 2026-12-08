@@ -7,6 +7,7 @@ import os
 import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -209,7 +210,7 @@ class Engine(threading.Thread):
             try:
                 await self.ensure_browser()
                 return await fn()
-            except lr.Cancelled:
+            except (lr.Cancelled, lr.LoginCancelled):
                 raise
             except Exception as e:
                 if i == len(waits) or lr.CANCEL.is_set():
@@ -224,17 +225,40 @@ class Engine(threading.Thread):
         return await self._retry(f"Неделя {w['weekNumber']}",
                                  lambda: lr.open_week(self.page, self.store, self.args, course["id"], w), waits)
 
-    async def connect(self):
+    async def connect(self, fresh: bool = False):
         try:
-            self.emit("status", "Запуск браузера…", MUTED)
+            if fresh:
+                await self._wipe_session()
+            self.emit("status", "Вхожу на сайт…", MUTED)
             await self._retry("Подключение", self.ensure_browser)
             courses = self.store.courses.get("courses", [])
             lr.log(f"Подключено, курсов: {len(courses)}")
             self.emit("courses", courses)
             self.emit("status", "Готово", GREEN)
+        except lr.LoginCancelled:
+            lr.forget_credentials()
+            await self._close_browser()
+            self.emit("status", "Нужен вход", AMBER)
+            self.emit("need_login")
         except BaseException as e:
             traceback.print_exc()
-            self.emit("fatal", f"Не удалось подключиться: {e}")
+            self.emit("fatal", f"Не удалось подключиться: {short(e)}")
+
+    async def _wipe_session(self):
+        await self._close_browser()
+        self.store = lr.ApiStore()
+        for _ in range(10):
+            await asyncio.to_thread(shutil.rmtree, lr.PROFILE_DIR, True)
+            if not lr.PROFILE_DIR.exists():
+                break
+            await asyncio.sleep(1)
+
+    async def logout(self):
+        self.emit("status", "Выхожу…", MUTED)
+        lr.forget_credentials()
+        await self._wipe_session()
+        self.emit("status", "Нужен вход", AMBER)
+        self.emit("need_login")
 
     async def _course_weeks(self, cid: int) -> list[dict]:
         async def load():
@@ -493,13 +517,18 @@ def set_icon(win) -> None:
         win.after(250, lambda: win.iconbitmap(ico))
 
 
+
+
+ALL = "Все предметы"
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         ctk.set_appearance_mode("dark")
         self.title("Лекции KBTU")
-        self.geometry("560x680")
-        self.minsize(480, 520)
+        self.geometry("560x700")
+        self.minsize(480, 540)
         self.configure(fg_color=BG)
         set_icon(self)
 
@@ -512,6 +541,7 @@ class App(ctk.CTk):
         self.rows: dict[int, dict] = {}
         self.current: tuple | None = None
         self.progress_t = 0.0
+        self._dialog = None
 
         lr.LOG_HOOK = lambda m: self.events.put(("log", m))
         lr.PROGRESS_HOOK = lambda vid, t, d: self.events.put(("progress", vid, t, d))
@@ -529,7 +559,13 @@ class App(ctk.CTk):
         self.after(20000, self._night_check)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._pump)
-        self.engine.submit(self.engine.connect())
+        if lr.saved_user():
+            self.account_lbl.configure(text=f"UniNet: {lr.saved_user()}")
+            self.engine.submit(self.engine.connect())
+        else:
+            self._handle("status", "Нужен вход", AMBER)
+            self._handle("need_login")
+            self.after(400, self._login_prompt)
 
     def _button(self, parent, text, cmd, primary=False, **kw):
         base = dict(text=text, command=cmd, height=34, corner_radius=10,
@@ -546,28 +582,43 @@ class App(ctk.CTk):
         self.f_bold = ctk.CTkFont(UI_BOLD, 13)
 
         head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", padx=20, pady=(16, 10))
-        self.title_lbl = ctk.CTkLabel(head, text=TITLE, font=ctk.CTkFont(UI_BOLD, 20), text_color=TEXT)
-        self.title_lbl.pack(side="left")
+        head.pack(fill="x", padx=20, pady=(14, 10))
+        brand = ctk.CTkFrame(head, fg_color="transparent")
+        brand.pack(side="left")
+        self.title_lbl = ctk.CTkLabel(brand, text=TITLE, font=ctk.CTkFont(UI_BOLD, 20), text_color=TEXT, anchor="w")
+        self.title_lbl.pack(anchor="w")
         self.title_lbl.bind("<Button-1>", self._on_title_click)
+        acc = ctk.CTkFrame(brand, fg_color="transparent")
+        acc.pack(anchor="w")
+        self.account_lbl = ctk.CTkLabel(acc, text="вход не выполнен", font=self.f_small, text_color=MUTED)
+        self.account_lbl.pack(side="left")
+        self.logout_lbl = ctk.CTkLabel(acc, text="", font=self.f_small, text_color=ACCENT, cursor="hand2")
+        self.logout_lbl.pack(side="left", padx=(8, 0))
+        self.logout_lbl.bind("<Button-1>", lambda _e: self.on_logout())
         self.status_lbl = ctk.CTkLabel(head, text="●  Запуск…", font=self.f_small, text_color=MUTED)
-        self.status_lbl.pack(side="right")
+        self.status_lbl.pack(side="right", anchor="n", pady=(4, 0))
+
+        pick = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        pick.pack(fill="x", padx=20)
+        row = ctk.CTkFrame(pick, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=14)
+        self.course_menu = ctk.CTkOptionMenu(
+            row, values=["загрузка…"], font=self.f_body, dropdown_font=self.f_body, fg_color=CARD_2,
+            button_color=CARD_2, button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD_2,
+            dropdown_hover_color=ACCENT, corner_radius=10, height=34, state="disabled", dynamic_resizing=False)
+        self.course_menu.pack(side="left", fill="x", expand=True)
+        self.start_btn = self._button(row, "Старт", self.on_start, primary=True, width=104, state="disabled")
+        self.start_btn.pack(side="right", padx=(10, 0))
 
         now = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
-        now.pack(fill="x", padx=20, pady=(0, 12))
-        top = ctk.CTkFrame(now, fg_color="transparent")
-        top.pack(fill="x", padx=14, pady=(12, 0))
-        text = ctk.CTkFrame(top, fg_color="transparent")
-        text.pack(side="left", fill="x", expand=True)
-        self.now_title = ctk.CTkLabel(text, text="Ничего не смотрится", font=self.f_body, text_color=TEXT, anchor="w")
-        self.now_title.pack(fill="x")
-        self.now_sub = ctk.CTkLabel(text, text="Подключаюсь к сайту…", font=self.f_small, text_color=MUTED,
+        now.pack(fill="x", padx=20, pady=12)
+        self.now_title = ctk.CTkLabel(now, text="Ничего не смотрится", font=self.f_body, text_color=TEXT, anchor="w")
+        self.now_title.pack(fill="x", padx=14, pady=(12, 0))
+        self.now_sub = ctk.CTkLabel(now, text="Подключаюсь к сайту…", font=self.f_small, text_color=MUTED,
                                     anchor="w")
-        self.now_sub.pack(fill="x")
-        self.start_btn = self._button(top, "Старт", self.on_start, primary=True, width=104, state="disabled")
-        self.start_btn.pack(side="right", padx=(10, 0))
+        self.now_sub.pack(fill="x", padx=14)
         bar_row = ctk.CTkFrame(now, fg_color="transparent")
-        bar_row.pack(fill="x", padx=14, pady=(10, 12))
+        bar_row.pack(fill="x", padx=14, pady=(8, 12))
         self.bar = ctk.CTkProgressBar(bar_row, height=6, corner_radius=3, fg_color=CARD_2, progress_color=ACCENT)
         self.bar.set(0)
         self.bar.pack(side="left", fill="x", expand=True)
@@ -577,7 +628,8 @@ class App(ctk.CTk):
         self.list = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=14,
                                            scrollbar_button_color=CARD_2, scrollbar_button_hover_color=ACCENT)
         self.list.pack(fill="both", expand=True, padx=20)
-        ctk.CTkLabel(self.list, text="«Старт» просмотрит все курсы и все недели —\nвсё, где на сайте нет галочки",
+        ctk.CTkLabel(self.list, text="Выберите предмет или «Все предметы» и нажмите «Старт».\n"
+                                     "Смотрятся только видео, где на сайте нет галочки.",
                      font=self.f_small, text_color=MUTED, justify="center").pack(pady=40)
 
         foot = ctk.CTkFrame(self, fg_color="transparent")
@@ -586,6 +638,25 @@ class App(ctk.CTk):
         self.log_lbl.pack(side="left", fill="x", expand=True)
         self.total_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED)
         self.total_lbl.pack(side="right")
+
+    @staticmethod
+    def _course_label(c):
+        name = c["name"] if len(c["name"]) < 40 else c["name"][:38] + "…"
+        return f"{lr.norm(c['code'])}  ·  {name}"
+
+    def _selected_courses(self) -> list[dict]:
+        label = self.course_menu.get()
+        if label == ALL:
+            return list(self.courses)
+        return [c for c in self.courses if self._course_label(c) == label]
+
+    def _set_idle_controls(self):
+        logged = bool(self.courses)
+        self.course_menu.configure(state="normal" if logged else "disabled")
+        self.logout_lbl.configure(text="Выйти" if lr.saved_user() else "")
+        if logged:
+            self.start_btn.configure(text="Старт", fg_color=ACCENT, hover_color=ACCENT_HOVER, state="normal",
+                                     command=self.on_start)
 
     def _pump(self):
         try:
@@ -603,12 +674,29 @@ class App(ctk.CTk):
         elif kind == "fatal":
             self.status_lbl.configure(text="●  Ошибка", text_color=RED)
             self.log_lbl.configure(text=a[0][:72])
+            self.start_btn.configure(text="Повторить", fg_color=ACCENT, hover_color=ACCENT_HOVER, state="normal",
+                                     command=self._reconnect)
+        elif kind == "need_login":
+            self.courses = []
+            self.course_menu.configure(values=["—"], state="disabled")
+            self.course_menu.set("—")
+            self.account_lbl.configure(text="вход не выполнен")
+            self.logout_lbl.configure(text="")
+            self.now_sub.configure(text="Войдите под своим логином и паролем UniNet")
+            self.start_btn.configure(text="Войти", fg_color=ACCENT, hover_color=ACCENT_HOVER, state="normal",
+                                     command=self._login_prompt)
         elif kind == "courses":
             self.courses = a[0]
-            if self.courses and not self.engine.busy:
-                self.start_btn.configure(state="normal")
+            user = lr.saved_user()
+            self.account_lbl.configure(text=f"UniNet: {user}" if user else "вход выполнен")
+            values = [ALL] + [self._course_label(c) for c in self.courses]
+            self.course_menu.configure(values=values)
+            if self.course_menu.get() not in values:
+                self.course_menu.set(ALL)
+            if not self.engine.busy:
+                self._set_idle_controls()
                 if not QUEUE_FILE.exists():
-                    self.now_sub.configure(text=f"Курсов: {len(self.courses)} — нажмите «Старт»")
+                    self.now_sub.configure(text=f"Предметов: {len(self.courses)} — выберите и нажмите «Старт»")
         elif kind == "clear":
             for w in self.list.winfo_children():
                 w.destroy()
@@ -644,8 +732,7 @@ class App(ctk.CTk):
                 self._update_total()
         elif kind == "idle":
             self.current = None
-            self.start_btn.configure(text="Старт", fg_color=ACCENT, hover_color=ACCENT_HOVER, state="normal",
-                                     command=self.on_start)
+            self._set_idle_controls()
             self.now_title.configure(text="Ничего не смотрится")
             self.now_sub.configure(text="Всё засчитано." if not QUEUE_FILE.exists()
                                    else "Не всё засчитано — «Старт» продолжит с видео без галочки.")
@@ -702,48 +789,102 @@ class App(ctk.CTk):
                                     + " — нажмите «Старт»")
 
     def on_start(self):
-        if not self.courses:
+        courses = self._selected_courses()
+        if not courses or self.engine.busy:
             return
         self.start_btn.configure(text="Стоп", fg_color="#3a3d5c", hover_color=RED, command=self.on_stop)
+        self.course_menu.configure(state="disabled")
+        self.logout_lbl.configure(text="")
         self.engine.busy = True
-        self.engine.submit(self.engine.run_all(list(self.courses)))
+        self.engine.submit(self.engine.run_all(courses))
 
     def on_stop(self):
         lr.CANCEL.set()
         self.start_btn.configure(text="Стоп…", state="disabled")
 
-    def ask_credentials(self):
+    def on_logout(self):
+        if self.engine.busy or not self.logout_lbl.cget("text"):
+            return
+        self.logout_lbl.configure(text="")
+        self.start_btn.configure(state="disabled")
+        self.course_menu.configure(state="disabled")
+        self.engine.submit(self.engine.logout())
+
+    def _reconnect(self):
+        if not lr.saved_user():
+            self._login_prompt()
+            return
+        self.start_btn.configure(state="disabled")
+        self.engine.submit(self.engine.connect())
+
+    def _login_prompt(self):
+        if self._dialog is not None:
+            return
+
+        def done(value):
+            if not value:
+                return
+            lr._kr_set(*value)
+            self.account_lbl.configure(text=f"UniNet: {value[0]}")
+            self.start_btn.configure(state="disabled")
+            self.now_sub.configure(text="Вхожу на сайт…")
+            self.engine.submit(self.engine.connect(fresh=True))
+
+        self._credentials_dialog(done)
+
+    def ask_credentials(self, reset: bool = False):
         result: dict = {}
-        done = threading.Event()
-        self.after(0, lambda: self._credentials_dialog(result, done))
-        done.wait()
+        ready = threading.Event()
+
+        def done(value):
+            result["value"] = value
+            ready.set()
+
+        self.after(0, lambda: self._credentials_dialog(done, "Неверный логин или пароль" if reset else ""))
+        ready.wait()
         return result.get("value")
 
-    def _credentials_dialog(self, result, done):
+    def _credentials_dialog(self, on_done, error: str = ""):
         win = ctk.CTkToplevel(self)
-        win.title("Вход KBTU")
-        win.geometry("320x230")
+        win.title("Вход в UniNet")
+        win.geometry("340x320")
+        win.resizable(False, False)
         win.configure(fg_color=BG)
         win.transient(self)
-        win.grab_set()
-        ctk.CTkLabel(win, text="Вход в KBTU", font=ctk.CTkFont(UI_BOLD, 16), text_color=TEXT).pack(pady=(16, 8))
-        u = ctk.CTkEntry(win, placeholder_text="Логин", width=260, height=34, fg_color=CARD_2, border_width=0)
+        win.after(150, win.grab_set)
+        ctk.CTkLabel(win, text="Вход в UniNet", font=ctk.CTkFont(UI_BOLD, 17), text_color=TEXT).pack(pady=(18, 0))
+        ctk.CTkLabel(win, text="логин и пароль от uninet.kbtu.kz", font=self.f_small, text_color=MUTED).pack(
+            pady=(0, 10))
+        u = ctk.CTkEntry(win, placeholder_text="Логин", width=270, height=34, fg_color=CARD_2, border_width=0,
+                         font=self.f_body)
         u.pack(pady=4)
-        p = ctk.CTkEntry(win, placeholder_text="Пароль", show="•", width=260, height=34, fg_color=CARD_2,
-                         border_width=0)
+        p = ctk.CTkEntry(win, placeholder_text="Пароль", show="•", width=270, height=34, fg_color=CARD_2,
+                         border_width=0, font=self.f_body)
         p.pack(pady=4)
-        ctk.CTkLabel(win, text="сохранится только на этом компьютере", font=self.f_small, text_color=MUTED).pack()
+        last = lr._kr_get("__username__") or (lr._SESSION_CREDS or ("",))[0]
+        if last:
+            u.insert(0, last)
+        err = ctk.CTkLabel(win, text=error, font=self.f_small, text_color=RED)
+        err.pack()
+        ctk.CTkLabel(win, text="Пароль хранится только на этом компьютере\n"
+                               "и вводится только на сайте KBTU (key.kbtu.kz)",
+                     font=self.f_small, text_color=MUTED, justify="center").pack()
 
         def finish(ok):
-            if ok and u.get().strip() and p.get():
-                result["value"] = (u.get().strip(), p.get())
+            value = (u.get().strip(), p.get()) if ok else None
+            if ok and not (value[0] and value[1]):
+                err.configure(text="Введите логин и пароль")
+                return
+            self._dialog = None
             win.destroy()
-            done.set()
+            on_done(value)
 
-        self._button(win, "Войти", lambda: finish(True), primary=True, width=260).pack(pady=10)
+        self._dialog = lambda: finish(False)
+        self._button(win, "Войти", lambda: finish(True), primary=True, width=270).pack(pady=(10, 0))
         win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        u.bind("<Return>", lambda _e: p.focus_set())
         p.bind("<Return>", lambda _e: finish(True))
-        u.focus_set()
+        win.after(200, (p if last else u).focus_set)
 
     def _on_key(self, e):
         key = {"Cyrillic_i": "b", "Cyrillic_I": "b", "Cyrillic_ef": "a", "Cyrillic_EF": "a"}.get(e.keysym, e.keysym)
@@ -792,6 +933,8 @@ class App(ctk.CTk):
     def on_close(self):
         lr.CANCEL.set()
         self.player.stop()
+        if self._dialog is not None:
+            self._dialog()
         self.status_lbl.configure(text="●  Закрываю…", text_color=MUTED)
         self.update()
         try:

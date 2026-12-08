@@ -54,6 +54,10 @@ class LoginError(RuntimeError):
     pass
 
 
+class LoginCancelled(LoginError):
+    pass
+
+
 class Stalled(Exception):
     pass
 
@@ -104,6 +108,28 @@ def _kr_set(user: str, pw: str) -> None:
         log("(системное хранилище паролей недоступно — логин запомнен только до закрытия программы)")
 
 
+def saved_user() -> str | None:
+    user = _kr_get("__username__")
+    if user and _kr_get(user):
+        return user
+    return _SESSION_CREDS[0] if _SESSION_CREDS else None
+
+
+def forget_credentials() -> None:
+    global _SESSION_CREDS
+    _SESSION_CREDS = None
+    try:
+        import keyring
+        user = keyring.get_password(KEYRING_SERVICE, "__username__")
+        for key in filter(None, (user, "__username__")):
+            try:
+                keyring.delete_password(KEYRING_SERVICE, key)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def get_credentials(reset: bool = False) -> tuple[str, str]:
     if not reset:
         user = _kr_get("__username__")
@@ -114,9 +140,9 @@ def get_credentials(reset: bool = False) -> tuple[str, str]:
             return _SESSION_CREDS
     if not CREDENTIALS_PROVIDER:
         raise LoginError("Нет сохранённого логина.")
-    got = CREDENTIALS_PROVIDER()
+    got = CREDENTIALS_PROVIDER(reset)
     if not got:
-        raise LoginError("Вход отменён.")
+        raise LoginCancelled("Вход отменён.")
     _kr_set(*got)
     return got
 
