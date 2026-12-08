@@ -1,5 +1,4 @@
 @echo off
-rem Пересобирает UniNetAutoWatcher.exe. Нужен .venv с зависимостями (см. requirements.txt).
 chcp 65001 >nul
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
@@ -14,10 +13,10 @@ if not exist ".venv\Scripts\python.exe" (
     --distpath . --workpath build --specpath build ^
     gui.py || goto :err
 echo.
-echo Готово: UniNetAutoWatcher.exe
+echo ok: UniNetAutoWatcher.exe
 pause
 exit /b 0
 :err
-echo Сборка не удалась.
+echo build failed
 pause
 exit /b 1

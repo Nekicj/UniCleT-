@@ -1,4 +1,3 @@
-"""Рисует icon.ico для exe: фиолетовый круг с кнопкой «play» на тёмном фоне."""
 from pathlib import Path
 
 from PIL import Image, ImageDraw

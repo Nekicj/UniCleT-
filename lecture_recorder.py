@@ -1,23 +1,4 @@
 #!/usr/bin/env python
-"""
-lecture_recorder.py — смотрит видеолекции на uninet.kbtu.kz под вашим аккаунтом
-в реальном времени (скорость 1x, от начала до конца) и записывает их звук.
-
-Как пишется звук:
-  tab      — звук берётся прямо из плеера во вкладке (Web Audio + MediaRecorder).
-             В колонки ничего не идёт, можно слушать своё — в запись не попадёт.
-             Файл .webm (Opus).
-  loopback — запасной вариант «как Bandicam»: пишется весь системный звук
-             (WASAPI loopback). Во время записи на компьютере должно быть тихо.
-             Файл .wav.
-  auto     — tab, а если плеер не отдаёт звук (DRM/тишина) — loopback.
-
-Примеры:
-  python lecture_recorder.py --login-only
-  python lecture_recorder.py --list
-  python lecture_recorder.py --course MAT1245 --weeks 14
-  python lecture_recorder.py --course MAT1245 --weeks 1-15 --show
-"""
 from __future__ import annotations
 
 import argparse
@@ -35,21 +16,44 @@ from pathlib import Path
 from playwright.async_api import async_playwright, Error as PWError
 
 BASE = "https://uninet.kbtu.kz"
-# Папка проекта: рядом с .exe (если собрано PyInstaller) или рядом с этим файлом.
-ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+
+
+def _app_root() -> Path:
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent
+    if sys.platform == "win32":
+        return Path(sys.executable).resolve().parent
+    d = Path.home() / ".uninet-auto-watcher"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+ROOT = _app_root()
 PROFILE_DIR = ROOT / "chrome-profile"
 OUT_DIR = ROOT / "recordings"
 STATE_FILE = OUT_DIR / "state.json"
 KEYRING_SERVICE = "uninet.kbtu.kz-lecture-recorder"
 
-# --------------------------------------------------------------------------- utils
 
-# Хуки для GUI: GUI подставляет сюда свои функции.
-LOG_HOOK = None            # fn(msg)
-PROGRESS_HOOK = None       # fn(video_id, t, d)
-CREDENTIALS_PROVIDER = None  # fn() -> (user, pw) | None
-CANCEL = threading.Event()  # выставить, чтобы прервать текущую запись
-LINGER_SEC = 15             # сколько секунд стоять на странице после конца ролика
+LOG_HOOK = None
+PROGRESS_HOOK = None
+CREDENTIALS_PROVIDER = None
+CANCEL = threading.Event()
+LINGER_SEC = 15
+
+
+BEDROOM = (
+    "",
+    "   ░░▒▒▓▓██  u n i n e t   a u t o   w a t c h e r  ██▓▓▒▒░░",
+    "",
+    "        3:33 am. экран погас. лекции идут.",
+    "        никто не смотрит, но всё засчитано.",
+    "",
+    "        ♪ KUDOKUSHI — bedroom",
+    "",
+    "   ✧･ﾟ: *✧･ﾟ:*   go back to sleep   *:･ﾟ✧*:･ﾟ✧",
+    "",
+)
 
 
 class Cancelled(Exception):
@@ -57,7 +61,7 @@ class Cancelled(Exception):
 
 
 class LoginError(RuntimeError):
-    """Не удалось войти. Обычное исключение (не SystemExit), чтобы GUI мог подождать и повторить."""
+    pass
 
 
 def log(msg: str) -> None:
@@ -65,7 +69,7 @@ def log(msg: str) -> None:
     if LOG_HOOK:
         try:
             LOG_HOOK(msg)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -86,14 +90,12 @@ _LOOKALIKES = str.maketrans("АВЕКМНОРСТХУ", "ABEKMHOPCTXY")
 
 
 def norm(s: str) -> str:
-    """Upper-case and map Cyrillic look-alike letters to Latin (сайт пишет «MAТ1245» с русской Т)."""
     return s.upper().translate(_LOOKALIKES)
 
 
 def parse_weeks(spec: str | None) -> set[int] | None:
     if not spec or not spec.strip():
         return None
-    # понимаем и «с 6 по 16», «6..16», «6 — 16», «6 16»
     spec = re.sub(r"(?i)(?<!\w)(с|from)(?!\w)", " ", spec)
     spec = re.sub(r"(?i)\s*(?:по|до|to|\.\.|—|–)\s*", "-", spec.strip())
     spec = re.sub(r"\s*-\s*", "-", spec)
@@ -115,7 +117,6 @@ def is_recorded(v: dict, state: dict) -> bool:
 
 
 def is_done(v: dict, state: dict, method: str) -> bool:
-    """Режим записи: уже есть файл. Режим «только просмотр»: сайт уже засчитал видео."""
     return bool(v.get("completed")) if method == "none" else is_recorded(v, state)
 
 
@@ -132,48 +133,65 @@ def save_state(state: dict) -> None:
     tmp.replace(STATE_FILE)
 
 
-# --------------------------------------------------------------------------- credentials
-# Логин и пароль хранятся в Диспетчере учётных данных Windows (keyring), не в файлах.
+_SESSION_CREDS: tuple[str, str] | None = None
+
+
+def _kr_get(key: str) -> str | None:
+    try:
+        import keyring
+        return keyring.get_password(KEYRING_SERVICE, key)
+    except Exception:
+        return None
+
+
+def _kr_set(user: str, pw: str) -> None:
+    global _SESSION_CREDS
+    _SESSION_CREDS = (user, pw)
+    try:
+        import keyring
+        keyring.set_password(KEYRING_SERVICE, "__username__", user)
+        keyring.set_password(KEYRING_SERVICE, user, pw)
+    except Exception:
+        log("(системное хранилище паролей недоступно — логин запомнен только до закрытия программы)")
+
 
 def get_credentials(reset: bool = False) -> tuple[str, str]:
-    import keyring
-
-    user = None if reset else keyring.get_password(KEYRING_SERVICE, "__username__")
-    pw = keyring.get_password(KEYRING_SERVICE, user) if user else None
-    if user and pw:
-        return user, pw
+    if not reset:
+        user = _kr_get("__username__")
+        pw = _kr_get(user) if user else None
+        if user and pw:
+            return user, pw
+        if _SESSION_CREDS:
+            return _SESSION_CREDS
     if CREDENTIALS_PROVIDER:
         got = CREDENTIALS_PROVIDER()
         if not got:
             raise LoginError("Вход отменён.")
-        user, pw = got
-        keyring.set_password(KEYRING_SERVICE, "__username__", user)
-        keyring.set_password(KEYRING_SERVICE, user, pw)
-        return user, pw
+        _kr_set(*got)
+        return got
     if not sys.stdin or not sys.stdin.isatty():
         raise LoginError("Нет сохранённого логина. Запустите в терминале: python lecture_recorder.py --login-only")
-    print("\nВход в KBTU. Данные сохранятся в Диспетчере учётных данных Windows.")
+    print("\nВход в KBTU. Данные сохранятся в системном хранилище паролей.")
     user = input("  Логин: ").strip()
     pw = getpass.getpass("  Пароль (не отображается): ")
-    keyring.set_password(KEYRING_SERVICE, "__username__", user)
-    keyring.set_password(KEYRING_SERVICE, user, pw)
+    _kr_set(user, pw)
     return user, pw
 
 
 def forget_credentials() -> None:
-    import keyring
-
-    user = keyring.get_password(KEYRING_SERVICE, "__username__")
+    global _SESSION_CREDS
+    _SESSION_CREDS = None
+    try:
+        import keyring
+    except Exception:
+        return
+    user = _kr_get("__username__")
     for key in filter(None, [user, "__username__"]):
         try:
             keyring.delete_password(KEYRING_SERVICE, key)
         except Exception:
             pass
 
-
-# --------------------------------------------------------------------------- API capture
-# Скрипт не ходит в API сам: он открывает страницы сайта и читает JSON, который
-# сайт загружает своим токеном.
 
 class ApiStore:
     def __init__(self) -> None:
@@ -215,8 +233,6 @@ async def wait_until(pred, timeout: float, step: float = 0.25) -> bool:
     return pred()
 
 
-# --------------------------------------------------------------------------- login
-
 def on_login_page(url: str) -> bool:
     return "key.kbtu.kz" in url or re.search(r"uninet\.kbtu\.kz/login", url) is not None
 
@@ -226,7 +242,7 @@ async def ensure_logged_in(page, store: ApiStore, args) -> None:
         store.courses = None
         try:
             await page.goto(f"{BASE}/student/course-materials", wait_until="domcontentloaded")
-        except PWError as e:  # нет интернета / сайт лежит — ждём и пробуем снова
+        except PWError as e:
             if page.is_closed():
                 raise
             log(f"Сайт не открылся ({str(e).splitlines()[0]}), жду минуту…")
@@ -239,13 +255,11 @@ async def ensure_logged_in(page, store: ApiStore, args) -> None:
             log("Сайт не ответил, жду 30 секунд…")
             await asyncio.sleep(30)
             continue
-        # пароль спрашиваем заново, только если сайт прямо сказал, что он неверный
         await do_login(page, args, reset=attempt > 0 and args._login_failed)
     raise LoginError("Не удалось войти. Попробуйте: python lecture_recorder.py --login-only --reset-password --show")
 
 
 async def dump_debug(page, tag: str) -> None:
-    """Сохраняет скриншот и HTML страницы в debug/ — чтобы разобраться, если что-то пошло не так."""
     try:
         d = ROOT / "debug"
         d.mkdir(exist_ok=True)
@@ -253,7 +267,7 @@ async def dump_debug(page, tag: str) -> None:
         await page.screenshot(path=str(d / f"{stamp}-{tag}.png"))
         (d / f"{stamp}-{tag}.html").write_text(await page.content(), encoding="utf-8")
         log(f"   (скриншот и HTML страницы сохранены в debug/{stamp}-{tag}.*, адрес: {page.url.split('?')[0]})")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
@@ -264,7 +278,6 @@ SUBMIT_BTN = "#kc-login, button[type=submit], input[type=submit]"
 
 async def do_login(page, args, reset: bool = False) -> None:
     log("Нужен вход — выполняю авторизацию…")
-    # пароль спрашиваем до работы с браузером и в отдельном потоке, чтобы не стопорить Playwright
     try:
         user, pw = await asyncio.to_thread(get_credentials, reset)
     except LoginError:
@@ -286,7 +299,7 @@ async def do_login(page, args, reset: bool = False) -> None:
             raise LoginError("Окно браузера закрыли во время входа. Не закрывайте его — скрипт сам его спрячет.")
         log(f"Не нашёл форму входа: {str(e).splitlines()[0]}")
         await dump_debug(page, "login")
-        args._login_failed = False  # формы не было — это сбой сайта, а не неверный пароль
+        args._login_failed = False
         if args.show:
             log("Завершите вход вручную в окне браузера (жду до 5 минут)…")
             await page.wait_for_url(re.compile(r"uninet\.kbtu\.kz/student"), timeout=300000)
@@ -305,7 +318,7 @@ async def do_login(page, args, reset: bool = False) -> None:
         if await loc.count() and await loc.is_visible():
             err = (await loc.inner_text()).strip()
             break
-    args._login_failed = bool(err)  # есть текст ошибки на странице входа — значит, неверный пароль
+    args._login_failed = bool(err)
     log(f"Автовход не прошёл{': ' + err if err else ''}.")
     await dump_debug(page, "login-failed")
     if args.show or (getattr(args, "gui", False) and not getattr(args, "headless", False)):
@@ -316,8 +329,6 @@ async def do_login(page, args, reset: bool = False) -> None:
         if not args.show:
             await hide_window(page)
 
-
-# --------------------------------------------------------------------------- player JS (runs inside the Kinescope iframe)
 
 FIND = (
     "const __find = (root) => { const v = root.querySelector('video'); if (v) return v;"
@@ -334,8 +345,6 @@ JS_PREPARE = """async () => { __FIND__ const v = __find(document);
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const once = (ev, ms) => new Promise(r => { const t = setTimeout(r, ms); v.addEventListener(ev, () => { clearTimeout(t); r(); }, { once: true }); });
   v.muted = true; v.volume = 1; v.playbackRate = 1; v.loop = false;
-  // Kinescope при первом запуске сам перематывает туда, где остановились в прошлый раз.
-  // Даём ему это сделать (без звука), и только потом возвращаем на начало.
   if (v.paused) { try { await Promise.race([v.play(), sleep(4000)]); } catch (e) {} await sleep(1200); }
   v.pause();
   if (v.currentTime > 0.3) { v.currentTime = 0; await once('seeked', 4000); }
@@ -343,8 +352,6 @@ JS_PREPARE = """async () => { __FIND__ const v = __find(document);
 
 JS_SEEK0 = """() => { __FIND__ const v = __find(document); if (v) v.currentTime = 0; return true; }""".replace("__FIND__", FIND)
 
-# Режим «только смотреть»: звук плеера уходит в Web Audio с громкостью 0 и в колонки не попадает,
-# а для сайта и плеера видео играет как обычно (не muted, громкость 1).
 JS_SILENCE = """async () => { __FIND__ const v = __find(document); if (!v) return 'no-video';
   try {
     let S = window.__lr;
@@ -362,7 +369,7 @@ JS_SILENCE = """async () => { __FIND__ const v = __find(document); if (!v) retur
     window.__lrKeepMuted = false;
     return 'ok';
   } catch (e) {
-    window.__lrKeepMuted = true; v.muted = true;  // запасной вариант — просто выключить звук у плеера
+    window.__lrKeepMuted = true; v.muted = true;
     return 'muted: ' + e; } }""".replace("__FIND__", FIND)
 
 JS_PLAY = """async () => { __FIND__ const v = __find(document); if (!v) return 'no-video';
@@ -386,7 +393,7 @@ JS_START_TAB = """async ({ recId, monitor }) => { __FIND__ const v = __find(docu
   }
   try { S.analyser.disconnect(); } catch (e) {}
   if (S.ctx.state !== 'running') await S.ctx.resume();
-  v.muted = false;  // звук уже перехвачен в Web Audio и в колонки не идёт
+  v.muted = false;
   S.dest = S.ctx.createMediaStreamDestination();
   S.analyser.connect(S.dest);
   if (monitor) S.analyser.connect(S.ctx.destination);
@@ -408,10 +415,7 @@ JS_STOP_TAB = """async () => { const S = window.__lr; if (!S || !S.rec) return f
   await S.chain; try { S.analyser.disconnect(); } catch (e) {} return true; }"""
 
 
-# --------------------------------------------------------------------------- recorders
-
 class ChunkSink:
-    """Принимает куски .webm из браузера и дописывает в файл по мере записи."""
 
     def __init__(self) -> None:
         self.files: dict[str, object] = {}
@@ -438,7 +442,6 @@ class ChunkSink:
 
 
 class LoopbackRecorder:
-    """Запись системного звука (что играет в колонках), как Bandicam/OBS."""
 
     def __init__(self, path: Path, samplerate: int = 48000) -> None:
         self.path, self.sr = path, samplerate
@@ -467,7 +470,7 @@ class LoopbackRecorder:
                     if data.size:
                         self.peak = max(self.peak, float(np.abs(data).max()))
                     w.writeframes((np.clip(data, -1, 1) * 32767).astype("<i2").tobytes())
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             self.error = e
 
     def stop(self) -> None:
@@ -483,8 +486,6 @@ class SilentCapture(Exception):
 class Stalled(Exception):
     pass
 
-
-# --------------------------------------------------------------------------- page helpers
 
 def embed_id(video: dict) -> str:
     return video["url"].rstrip("/").split("/")[-1]
@@ -506,7 +507,7 @@ async def open_week(page, store: ApiStore, args, course_id: int, week: dict) -> 
         return await open_week(page, store, args, course_id, week)
     if not ok:
         raise RuntimeError(f"Не загрузились данные недели {week['weekNumber']}")
-    await asyncio.sleep(1.5)  # даём странице дорисоваться (и всплыть приветственному окну)
+    await asyncio.sleep(1.5)
     await dismiss_dialogs(page)
     return store.weeks_by_id[week["id"]]
 
@@ -515,7 +516,6 @@ DIALOG_BUTTONS = re.compile(r"^(Continue|Продолжить|Жалғастыр
 
 
 async def dismiss_dialogs(page) -> None:
-    """Закрывает всплывающие окна сайта (например «Welcome to the new WSP»), которые перекрывают страницу."""
     for _ in range(3):
         dlg = page.locator("[role=dialog], [role=alertdialog]").first
         if not await dlg.count() or not await dlg.is_visible():
@@ -568,7 +568,6 @@ async def select_video(page, video: dict):
         except PWError:
             return None
 
-    # ждём <video> внутри плеера; если плеер показывает только обложку — жмём по нему
     for i in range(60):
         st = await probe()
         if st and st["readyState"] >= 1:
@@ -580,8 +579,6 @@ async def select_video(page, video: dict):
         await asyncio.sleep(0.5)
     raise RuntimeError("Видео в плеере не загрузилось")
 
-
-# --------------------------------------------------------------------------- watching
 
 async def watch(page, frame, video: dict, method: str, out_base: Path, sink: ChunkSink, args) -> tuple[Path, float]:
     api_dur = float(video.get("durationSec") or 0)
@@ -625,7 +622,7 @@ async def watch(page, frame, video: dict, method: str, out_base: Path, sink: Chu
                 s = None
             if s is None:
                 if last_t > 0 and api_dur and last_t >= api_dur - 3:
-                    finished = True  # плеер закрылся сам в самом конце (автопереход)
+                    finished = True
                     break
                 raise Stalled("плеер пропал")
             t, d = s["t"], s["d"] if s["d"] and s["d"] == s["d"] and s["d"] != float("inf") else api_dur
@@ -676,8 +673,6 @@ async def watch(page, frame, video: dict, method: str, out_base: Path, sink: Chu
         if part and not finished and part.exists():
             part.unlink()
 
-    # не уходим со страницы сразу: даём сайту отправить последние секунды просмотра,
-    # иначе ролик может остаться «недосмотренным» (на сайте считается накопленное время)
     for _ in range(LINGER_SEC):
         if CANCEL.is_set():
             break
@@ -718,21 +713,16 @@ async def process_video(page, store, args, course, week, video, out_base, sink) 
                 await dump_debug(page, "video-failed")
                 raise
             log(f"   сбой ({str(e).splitlines()[0]}); перезапуск видео с начала")
-        # перезагрузка страницы: сбрасывает плеер и перехват звука
         await open_week(page, store, args, course["id"], week)
 
 
-# --------------------------------------------------------------------------- main
-
 async def hide_window(page) -> None:
-    """Уводит окно за край экрана. Не сворачиваем: свёрнутую вкладку Chrome считает скрытой,
-    и плеер может вставать на паузу."""
     try:
         cdp = await page.context.new_cdp_session(page)
         w = await cdp.send("Browser.getWindowForTarget")
         await cdp.send("Browser.setWindowBounds", {"windowId": w["windowId"], "bounds": {"windowState": "normal"}})
         await cdp.send("Browser.setWindowBounds", {"windowId": w["windowId"], "bounds": {"left": -4000, "top": 0}})
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log(f"(не удалось спрятать окно: {e})")
 
 
@@ -742,12 +732,11 @@ async def show_window(page) -> None:
         w = await cdp.send("Browser.getWindowForTarget")
         await cdp.send("Browser.setWindowBounds", {"windowId": w["windowId"], "bounds": {"left": 80, "top": 40}})
         await page.bring_to_front()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
 async def chrome_user_agent(p) -> str:
-    """Обычный (не Headless) user-agent установленного Chrome — чтобы плеер не видел разницы."""
     b = await p.chromium.launch(channel="chrome", headless=True)
     major = b.version.split(".")[0]
     await b.close()
@@ -755,10 +744,6 @@ async def chrome_user_agent(p) -> str:
 
 
 async def launch_browser(p, show: bool, mute: bool, headless: bool = False):
-    """Chrome с отдельным профилем.
-    headless=True — вообще без окна (самый «фоновый» режим);
-    show=False — окно за краем экрана; mute=True — Chrome не выводит звук в колонки
-    (запись из вкладки при этом работает)."""
     extra = [] if (show or headless) else ["--window-position=-4000,0"]
     if mute:
         extra.append("--mute-audio")
@@ -791,7 +776,7 @@ async def run(args) -> None:
 
     async with async_playwright() as p:
         if args.mute and args.method == "auto":
-            args.method = "tab"  # при выключенном звуке системную запись делать не из чего
+            args.method = "tab"
         ctx = await launch_browser(p, args.show, args.mute, getattr(args, "headless", False))
         await ctx.expose_binding("__lrChunk", sink.write)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
@@ -823,7 +808,6 @@ async def run(args) -> None:
                         continue
                     return nums
 
-            # ---- 1. какие курсы
             if args.course:
                 wanted = [norm(c) for c in args.course]
                 courses = [c for c in all_courses if any(
@@ -839,7 +823,6 @@ async def run(args) -> None:
             if not courses:
                 raise SystemExit("Курсы не найдены (проверьте --course).")
 
-            # ---- 2. какие недели в каждом курсе, и что в них лежит
             queue = []
             for course in courses:
                 store.course.pop(course["id"], None)
@@ -890,7 +873,6 @@ async def run(args) -> None:
                 if ans.lower() in ("n", "no", "н", "нет"):
                     return
 
-            # ---- смотрим и пишем
             for course, week, wdata, videos in queue:
                 todo = [v for v in videos if not v.get("_skip") and not is_done(v, state, args.method)]
                 if not todo:
@@ -906,10 +888,10 @@ async def run(args) -> None:
                     out_base = folder / f"{idx:02d} - {safe_name(v['title'], 60)}"
                     try:
                         path, method = await process_video(page, store, args, course, week, v, out_base, sink)
-                    except Exception as e:  # noqa: BLE001
+                    except Exception as e:
                         log(f"   ✘ не удалось: {str(e).splitlines()[0]}")
                         continue
-                    if path is None:  # режим «только просмотр»
+                    if path is None:
                         continue
                     state[str(v["id"])] = {
                         "file": str(path.relative_to(ROOT)),
@@ -944,11 +926,18 @@ def main() -> None:
     ap.add_argument("--login-only", action="store_true", help="только войти и сохранить сессию")
     ap.add_argument("--reset-password", action="store_true", help="заново ввести логин и пароль")
     ap.add_argument("--forget-password", action="store_true", help="удалить сохранённый логин и пароль")
+    ap.add_argument("--bedroom", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.bedroom:
+        for line in BEDROOM:
+            print(line, flush=True)
+            time.sleep(0.06)
+        return
 
     if args.forget_password:
         forget_credentials()
-        print("Логин и пароль удалены из Диспетчера учётных данных.")
+        print("Логин и пароль удалены.")
         return
     if args.reset_password:
         get_credentials(reset=True)
