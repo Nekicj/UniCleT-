@@ -14,7 +14,7 @@
 ```
 
 пароль остаётся в хранилище паролей **твоего** компа и вводится только на `key.kbtu.kz`.
-нужен google chrome. `background.png` рядом с программой — свой фон в ромбе.
+нужен google chrome.
 
 <p align="center"><img src="assets/26bd.jpg" width="260" alt="26BD"><br><b><code>26BD</code></b></p>
 
