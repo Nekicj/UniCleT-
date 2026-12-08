@@ -512,6 +512,14 @@ class Bedroom:
             self.proc = None
 
 
+def shape_file():
+    for ext in ("png", "webp", "gif"):
+        p = lr.ROOT / f"shape.{ext}"
+        if p.exists():
+            return p
+    return None
+
+
 def set_icon(win) -> None:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     ico = os.path.join(base, "icon.ico")
@@ -555,6 +563,9 @@ class App(ctk.CTk):
         self._diamond = False
         self._normal_geo = ""
         self._edge_job = None
+        self._mini_job = None
+        self._mini_geom = (0, 0, 0, 0)
+        self._art = None
         self._drag = (0, 0)
         self._night_seen = ""
         self.player = Bedroom()
@@ -912,7 +923,7 @@ class App(ctk.CTk):
             return
         self._glitched = not self._glitched
         self.title_lbl.configure(text=TITLE, text_color=ACCENT if self._glitched else TEXT)
-        self._set_diamond(self._glitched)
+        self._set_shape(self._glitched)
         if not self._glitched:
             self.player.stop()
             self.log_lbl.configure(text="")
@@ -922,66 +933,224 @@ class App(ctk.CTk):
                                      "browser": "♪ KUDOKUSHI — bedroom → браузер · положите bedroom.mp3 рядом",
                                      "error": "♪ bedroom не включился"}[how])
 
-    def _set_diamond(self, on: bool):
+    def _work_area(self):
+        area = (ctypes.c_long * 4)(0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
+        ctypes.windll.user32.SystemParametersInfoW(0x30, 0, area, 0)
+        return tuple(area)
+
+    def _place_shape(self, wpx: int, hpx: int):
+        left, top, right, bottom = self._work_area()
+        cx = self.winfo_rootx() + self.winfo_width() // 2
+        cy = self.winfo_rooty() + self.winfo_height() // 2
+        x = min(max(left, cx - wpx // 2), right - wpx)
+        y = min(max(top, cy - hpx // 2), bottom - hpx)
+        scale = self._get_window_scaling()
+        self.minsize(50, 50)
+        self.overrideredirect(True)
+        self.geometry(f"{round(wpx / scale)}x{round(hpx / scale)}+{x}+{y}")
+        self.body.pack_forget()
+        self.edge.delete("all")
+        self.edge.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def _set_shape(self, on: bool):
         if sys.platform != "win32" or on == self._diamond:
             return
         self._diamond = on
-        user32 = ctypes.windll.user32
         if not on:
-            if self._edge_job:
-                self.after_cancel(self._edge_job)
-                self._edge_job = None
-            user32.SetWindowRgn(user32.GetParent(self.winfo_id()), None, True)
+            for job in (self._edge_job, self._mini_job):
+                if job:
+                    self.after_cancel(job)
+            self._edge_job = self._mini_job = None
+            ctypes.windll.user32.SetWindowRgn(ctypes.windll.user32.GetParent(self.winfo_id()), None, True)
             self.overrideredirect(False)
             self.edge.place_forget()
+            self.edge.delete("all")
+            self._art = None
             self.body.place_forget()
             self.body.pack(fill="both", expand=True)
             self.minsize(480, 540)
             self.geometry(self._normal_geo)
             return
         self._normal_geo = self.geometry()
+        art = shape_file()
+        if art:
+            try:
+                self._enter_art(art)
+                return
+            except Exception:
+                traceback.print_exc()
+        self._enter_diamond()
+
+    def _enter_diamond(self):
         scale = self._get_window_scaling()
-        area = (ctypes.c_long * 4)(0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
-        user32.SystemParametersInfoW(0x30, 0, area, 0)
-        left, top, right, bottom = area
+        left, top, right, bottom = self._work_area()
         side = int(min(940 * scale, bottom - top - 20 * scale, right - left - 20 * scale))
-        cx = self.winfo_rootx() + self.winfo_width() // 2
-        cy = self.winfo_rooty() + self.winfo_height() // 2
-        x = min(max(left, cx - side // 2), right - side)
-        y = min(max(top, cy - side // 2), bottom - side)
-        self.minsize(100, 100)
-        self.overrideredirect(True)
-        self.geometry(f"{round(side / scale)}x{round(side / scale)}+{x}+{y}")
-        self.body.pack_forget()
-        self.edge.place(x=0, y=0, relwidth=1, relheight=1)
+        self._place_shape(side, side)
         h = int(side * 0.53)
         self.body.place(relx=0.5, rely=0.5, anchor="center", width=side - h - int(8 * scale), height=h)
         self.body.lift()
         self.update()
-        self._shape_diamond()
-
-    def _shape_diamond(self):
-        from ctypes import wintypes
         w, h = self.winfo_width(), self.winfo_height()
-        pts = (wintypes.POINT * 4)(wintypes.POINT(w // 2, 0), wintypes.POINT(w, h // 2),
-                                   wintypes.POINT(w // 2, h), wintypes.POINT(0, h // 2))
-        rgn = ctypes.windll.gdi32.CreatePolygonRgn(pts, 4, 1)
-        ctypes.windll.user32.SetWindowRgn(ctypes.windll.user32.GetParent(self.winfo_id()), rgn, True)
+        self._apply_region([(w // 2, 0), (w, h // 2), (w // 2, h), (0, h // 2)])
         c = self.edge
-        c.delete("all")
         for inset, tag in ((3, "edge"), (14, "inner")):
             c.create_polygon(w // 2, inset, w - inset, h // 2, w // 2, h - inset, inset, h // 2,
                              fill="", outline=ACCENT if tag == "edge" else CARD_2, width=3 if tag == "edge" else 1,
                              tags=tag)
         top = (h - self.body.winfo_height()) // 2
-        font = (UI_BOLD, 14)
-        c.create_text(w // 2 - 18, int(top * 0.72), text="◇", fill=MUTED, font=font, tags=("btn", "shape"))
-        c.create_text(w // 2 + 18, int(top * 0.72), text="✕", fill=MUTED, font=font, tags=("btn", "close"))
+        self._corner_buttons(w // 2, int(top * 0.72), 18)
+        self._pulse_edge()
+
+    def _apply_region(self, points=None, rects=None):
+        user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+        if points:
+            arr = (ctypes.c_long * (len(points) * 2))(*[v for p in points for v in p])
+            rgn = gdi32.CreatePolygonRgn(arr, len(points), 1)
+        else:
+            n = len(rects)
+            right = max(r[2] for r in rects)
+            bottom = max(r[3] for r in rects)
+            head = (ctypes.c_ulong * 8)(32, 1, n, n * 16, 0, 0, right, bottom)
+            body = (ctypes.c_long * (n * 4))(*[v for r in rects for v in r])
+            blob = bytes(head) + bytes(body)
+            rgn = gdi32.ExtCreateRegion(None, len(blob), blob)
+            if not rgn:
+                rgn = gdi32.CreateRectRgn(0, 0, 0, 0)
+                for r in rects:
+                    part = gdi32.CreateRectRgn(*r)
+                    gdi32.CombineRgn(rgn, rgn, part, 2)
+                    gdi32.DeleteObject(part)
+        user32.SetWindowRgn(user32.GetParent(self.winfo_id()), rgn, True)
+
+    def _enter_art(self, path):
+        from PIL import Image, ImageDraw, ImageEnhance, ImageTk
+        scale = self._get_window_scaling()
+        left, top, right, bottom = self._work_area()
+        img = Image.open(path).convert("RGBA")
+        fit = min((bottom - top - 20 * scale) / img.height, (right - left - 20 * scale) / img.width,
+                  1000 * scale / img.height)
+        img = img.resize((max(1, int(img.width * fit)), max(1, int(img.height * fit))), Image.LANCZOS)
+        w, h = img.size
+        mask = img.getchannel("A").point(lambda a: 255 if a > 127 else 0)
+        pw, ph = int(330 * scale), int(236 * scale)
+        x0, y0 = self._panel_spot(mask, pw, ph)
+
+        dark = ImageEnhance.Brightness(img.convert("RGB")).enhance(0.62)
+        shade = Image.new("L", img.size, 0)
+        ImageDraw.Draw(shade).rounded_rectangle((x0, y0, x0 + pw, y0 + ph), radius=int(14 * scale), fill=165)
+        dark = Image.composite(Image.new("RGB", img.size, BG), dark, shade)
+        bg = Image.new("RGB", img.size, BG)
+        bg.paste(dark, mask=mask)
+
+        self._place_shape(w, h)
+        self.update()
+        rows = mask.tobytes()
+        rects = [(m.start(), y, m.end(), y + 1) for y in range(h)
+                 for m in re.finditer(rb"\xff+", rows[y * w:(y + 1) * w])]
+        self._apply_region(rects=rects)
+        self._art = ImageTk.PhotoImage(bg)
+        self.edge.create_image(0, 0, image=self._art, anchor="nw")
+        self._build_mini(x0, y0, pw, ph, scale)
+
+    def _panel_spot(self, mask, pw, ph):
+        step = 6
+        gw, gh = mask.width // step, mask.height // step
+        small = mask.resize((gw, gh), 0).tobytes()
+        filled = [[0] * (gw + 1) for _ in range(gh + 1)]
+        for y in range(gh):
+            run = 0
+            for x in range(gw):
+                run += small[y * gw + x] > 127
+                filled[y + 1][x + 1] = filled[y][x + 1] + run
+        cw, ch = -(-pw // step), -(-ph // step)
+        best = None
+        for gy in range(0, gh - ch + 1):
+            for gx in range(0, gw - cw + 1):
+                total = filled[gy + ch][gx + cw] - filled[gy][gx + cw] - filled[gy + ch][gx] + filled[gy][gx]
+                if total == cw * ch:
+                    score = (abs(gy + ch / 2 - gh / 2) // 4, -abs(gx + cw / 2 - gw / 2))
+                    if best is None or score > best[0]:
+                        best = (score, gx, gy)
+        if not best:
+            return max(0, (mask.width - pw) // 2), max(0, (mask.height - ph) // 2)
+        return best[1] * step, best[2] * step
+
+    def _build_mini(self, x0, y0, pw, ph, k):
+        c = self.edge
+        pad = int(16 * k)
+        f = lambda size, bold=False: (UI_BOLD if bold else UI, -int(size * k))
+        X0, X1, Y = x0 + pad, x0 + pw - pad, y0 + pad
+        c.create_text(X0, Y, text=TITLE, anchor="nw", fill=TEXT, font=f(17, True), tags="m_title")
+        self._corner_buttons(X1 - int(36 * k), Y + int(11 * k), int(16 * k), font=f(13, True))
+        c.create_text(X0, Y + int(30 * k), text="", anchor="nw", font=f(11), tags="m_status")
+        c.create_text(X0, Y + int(52 * k), text="", anchor="nw", fill=ACCENT, font=f(12, True),
+                      tags=("btn", "m_course"))
+        c.create_text(X0, Y + int(80 * k), text="", anchor="nw", fill=TEXT, font=f(12), tags="m_now")
+        c.create_text(X0, Y + int(99 * k), text="", anchor="nw", fill=MUTED, font=f(11), tags="m_sub")
+        by = Y + int(124 * k)
+        c.create_rectangle(X0, by, X1, by + int(5 * k), fill=CARD_2, width=0)
+        c.create_rectangle(X0, by, X0, by + int(5 * k), fill=ACCENT, width=0, tags="m_bar")
+        c.create_text(X0, by + int(12 * k), text="", anchor="nw", fill=MUTED, font=(MONO, -int(11 * k)),
+                      tags="m_time")
+        c.create_text(X1, by + int(12 * k), text="", anchor="ne", fill=MUTED, font=f(11), tags="m_total")
+        ty = by + int(38 * k)
+        r = int(9 * k)
+        pts = [X0 + r, ty, X1 - r, ty, X1, ty, X1, ty + r, X1, ty + int(34 * k) - r, X1, ty + int(34 * k),
+               X1 - r, ty + int(34 * k), X0 + r, ty + int(34 * k), X0, ty + int(34 * k), X0, ty + int(34 * k) - r,
+               X0, ty + r, X0, ty]
+        c.create_polygon(pts, smooth=True, fill=ACCENT, outline="", tags=("btn", "m_start", "m_start_bg"))
+        c.create_text((X0 + X1) // 2, ty + int(17 * k), text="", fill="#ffffff", font=f(13, True),
+                      tags=("btn", "m_start", "m_start_txt"))
+        c.tag_bind("m_start", "<Button-1>", lambda _e: self._mini_start())
+        c.tag_bind("m_course", "<Button-1>", lambda _e: self._mini_course())
+        self._mini_geom = (X0, X1, by, int(5 * k))
+        self._mini_sync()
+
+    def _mini_start(self):
+        if str(self.start_btn.cget("state")) == "normal":
+            self.start_btn.invoke()
+            self._mini_sync(again=False)
+
+    def _mini_course(self):
+        if self.engine.busy or str(self.course_menu.cget("state")) != "normal":
+            return
+        values = list(self.course_menu.cget("values"))
+        cur = self.course_menu.get()
+        self.course_menu.set(values[(values.index(cur) + 1) % len(values)] if cur in values else values[0])
+        self._mini_sync(again=False)
+
+    def _mini_sync(self, again: bool = True):
+        if not self._diamond or not self._art:
+            return
+        c = self.edge
+        cut = lambda s, n: s if len(s) <= n else s[:n - 1] + "…"
+        c.itemconfigure("m_status", text=self.status_lbl.cget("text").replace("●  ", "● "),
+                        fill=self.status_lbl.cget("text_color"))
+        course = self.course_menu.get()
+        c.itemconfigure("m_course", text=f"‹ {cut(course, 34)} ›" if self.courses else cut(course, 34))
+        c.itemconfigure("m_now", text=cut(self.now_title.cget("text"), 40))
+        c.itemconfigure("m_sub", text=cut(self.now_sub.cget("text"), 46))
+        x0, x1, by, bh = self._mini_geom
+        c.coords("m_bar", x0, by, x0 + (x1 - x0) * float(self.bar.get()), by + bh)
+        c.itemconfigure("m_time", text=self.now_time.cget("text"))
+        c.itemconfigure("m_total", text=self.total_lbl.cget("text").split("  ·  ≈")[0])
+        enabled = str(self.start_btn.cget("state")) == "normal"
+        stop = self.start_btn.cget("text").startswith("Стоп")
+        c.itemconfigure("m_start_bg", fill=(("#3a3d5c" if stop else ACCENT) if enabled else CARD_2))
+        c.itemconfigure("m_start_txt", text=self.start_btn.cget("text"), fill="#ffffff" if enabled else MUTED)
+        if again:
+            self._mini_job = self.after(300, self._mini_sync)
+
+    def _corner_buttons(self, x, y, gap, font=None):
+        c = self.edge
+        font = font or (UI_BOLD, 14)
+        c.create_text(x - gap, y, text="◇", fill=MUTED, font=font, tags=("btn", "shape"))
+        c.create_text(x + gap, y, text="✕", fill=MUTED, font=font, tags=("btn", "close"))
         c.tag_bind("shape", "<Button-1>", lambda _e: self._glitch_mode())
         c.tag_bind("close", "<Button-1>", lambda _e: self.on_close())
-        c.tag_bind("btn", "<Enter>", lambda _e: c.itemconfigure("current", fill=TEXT))
-        c.tag_bind("btn", "<Leave>", lambda _e: c.itemconfigure("btn", fill=MUTED))
-        self._pulse_edge()
+        for tag in ("shape", "close"):
+            c.tag_bind(tag, "<Enter>", lambda _e, t=tag: c.itemconfigure(t, fill=TEXT))
+            c.tag_bind(tag, "<Leave>", lambda _e, t=tag: c.itemconfigure(t, fill=MUTED))
 
     def _pulse_edge(self):
         if not self._diamond:
