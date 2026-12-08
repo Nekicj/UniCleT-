@@ -16,4 +16,6 @@
 пароль остаётся в хранилище паролей **твоего** компа и вводится только на `key.kbtu.kz`.
 нужен google chrome. `background.png` рядом с программой — свой фон в ромбе.
 
+<p align="center"><img src="assets/26bd.jpg" width="260" alt="26BD"><br><b><code>26BD</code></b></p>
+
 <sub>[PolyForm Noncommercial 1.0.0](LICENSE.md) · не продавать · с kbtu не связано · 3:33</sub>
