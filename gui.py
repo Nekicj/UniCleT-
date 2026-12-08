@@ -16,6 +16,8 @@ import traceback
 import webbrowser
 from types import SimpleNamespace
 
+import tkinter as tk
+
 import customtkinter as ctk
 from playwright.async_api import async_playwright
 
@@ -550,6 +552,10 @@ class App(ctk.CTk):
         self._keys: list[str] = []
         self._clicks: list[float] = []
         self._glitched = False
+        self._diamond = False
+        self._normal_geo = ""
+        self._edge_job = None
+        self._drag = (0, 0)
         self._night_seen = ""
         self.player = Bedroom()
 
@@ -581,7 +587,13 @@ class App(ctk.CTk):
         self.f_mono = ctk.CTkFont(MONO, 12)
         self.f_bold = ctk.CTkFont(UI_BOLD, 13)
 
-        head = ctk.CTkFrame(self, fg_color="transparent")
+        self.edge = tk.Canvas(self, bg=BG, highlightthickness=0, cursor="fleur")
+        self.edge.bind("<ButtonPress-1>", self._drag_start)
+        self.edge.bind("<B1-Motion>", self._drag_move)
+        self.body = tk.Frame(self, bg=BG)
+        self.body.pack(fill="both", expand=True)
+
+        head = ctk.CTkFrame(self.body, fg_color="transparent")
         head.pack(fill="x", padx=20, pady=(14, 10))
         brand = ctk.CTkFrame(head, fg_color="transparent")
         brand.pack(side="left")
@@ -598,7 +610,7 @@ class App(ctk.CTk):
         self.status_lbl = ctk.CTkLabel(head, text="●  Запуск…", font=self.f_small, text_color=MUTED)
         self.status_lbl.pack(side="right", anchor="n", pady=(4, 0))
 
-        pick = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        pick = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
         pick.pack(fill="x", padx=20)
         row = ctk.CTkFrame(pick, fg_color="transparent")
         row.pack(fill="x", padx=14, pady=14)
@@ -610,7 +622,7 @@ class App(ctk.CTk):
         self.start_btn = self._button(row, "Старт", self.on_start, primary=True, width=104, state="disabled")
         self.start_btn.pack(side="right", padx=(10, 0))
 
-        now = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        now = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
         now.pack(fill="x", padx=20, pady=12)
         self.now_title = ctk.CTkLabel(now, text="Ничего не смотрится", font=self.f_body, text_color=TEXT, anchor="w")
         self.now_title.pack(fill="x", padx=14, pady=(12, 0))
@@ -625,15 +637,15 @@ class App(ctk.CTk):
         self.now_time = ctk.CTkLabel(bar_row, text="", font=self.f_mono, text_color=MUTED, width=96, anchor="e")
         self.now_time.pack(side="right")
 
-        self.list = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=14,
+        self.list = ctk.CTkScrollableFrame(self.body, fg_color=CARD, corner_radius=14,
                                            scrollbar_button_color=CARD_2, scrollbar_button_hover_color=ACCENT)
         self.list.pack(fill="both", expand=True, padx=20)
         ctk.CTkLabel(self.list, text="Выберите предмет или «Все предметы» и нажмите «Старт».\n"
                                      "Смотрятся только видео, где на сайте нет галочки.",
                      font=self.f_small, text_color=MUTED, justify="center").pack(pady=40)
 
-        foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.pack(fill="x", padx=22, pady=(8, 14))
+        foot = ctk.CTkFrame(self.body, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=22, pady=(8, 14), after=now)
         self.log_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED, anchor="w")
         self.log_lbl.pack(side="left", fill="x", expand=True)
         self.total_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED)
@@ -900,6 +912,7 @@ class App(ctk.CTk):
             return
         self._glitched = not self._glitched
         self.title_lbl.configure(text=TITLE, text_color=ACCENT if self._glitched else TEXT)
+        self._set_diamond(self._glitched)
         if not self._glitched:
             self.player.stop()
             self.log_lbl.configure(text="")
@@ -908,6 +921,81 @@ class App(ctk.CTk):
         self.log_lbl.configure(text={"file": "♪ KUDOKUSHI — bedroom",
                                      "browser": "♪ KUDOKUSHI — bedroom → браузер · положите bedroom.mp3 рядом",
                                      "error": "♪ bedroom не включился"}[how])
+
+    def _set_diamond(self, on: bool):
+        if sys.platform != "win32" or on == self._diamond:
+            return
+        self._diamond = on
+        user32 = ctypes.windll.user32
+        if not on:
+            if self._edge_job:
+                self.after_cancel(self._edge_job)
+                self._edge_job = None
+            user32.SetWindowRgn(user32.GetParent(self.winfo_id()), None, True)
+            self.overrideredirect(False)
+            self.edge.place_forget()
+            self.body.place_forget()
+            self.body.pack(fill="both", expand=True)
+            self.minsize(480, 540)
+            self.geometry(self._normal_geo)
+            return
+        self._normal_geo = self.geometry()
+        scale = self._get_window_scaling()
+        area = (ctypes.c_long * 4)(0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
+        user32.SystemParametersInfoW(0x30, 0, area, 0)
+        left, top, right, bottom = area
+        side = int(min(940 * scale, bottom - top - 20 * scale, right - left - 20 * scale))
+        cx = self.winfo_rootx() + self.winfo_width() // 2
+        cy = self.winfo_rooty() + self.winfo_height() // 2
+        x = min(max(left, cx - side // 2), right - side)
+        y = min(max(top, cy - side // 2), bottom - side)
+        self.minsize(100, 100)
+        self.overrideredirect(True)
+        self.geometry(f"{round(side / scale)}x{round(side / scale)}+{x}+{y}")
+        self.body.pack_forget()
+        self.edge.place(x=0, y=0, relwidth=1, relheight=1)
+        h = int(side * 0.53)
+        self.body.place(relx=0.5, rely=0.5, anchor="center", width=side - h - int(8 * scale), height=h)
+        self.body.lift()
+        self.update()
+        self._shape_diamond()
+
+    def _shape_diamond(self):
+        from ctypes import wintypes
+        w, h = self.winfo_width(), self.winfo_height()
+        pts = (wintypes.POINT * 4)(wintypes.POINT(w // 2, 0), wintypes.POINT(w, h // 2),
+                                   wintypes.POINT(w // 2, h), wintypes.POINT(0, h // 2))
+        rgn = ctypes.windll.gdi32.CreatePolygonRgn(pts, 4, 1)
+        ctypes.windll.user32.SetWindowRgn(ctypes.windll.user32.GetParent(self.winfo_id()), rgn, True)
+        c = self.edge
+        c.delete("all")
+        for inset, tag in ((3, "edge"), (14, "inner")):
+            c.create_polygon(w // 2, inset, w - inset, h // 2, w // 2, h - inset, inset, h // 2,
+                             fill="", outline=ACCENT if tag == "edge" else CARD_2, width=3 if tag == "edge" else 1,
+                             tags=tag)
+        top = (h - self.body.winfo_height()) // 2
+        font = (UI_BOLD, 14)
+        c.create_text(w // 2 - 18, int(top * 0.72), text="◇", fill=MUTED, font=font, tags=("btn", "shape"))
+        c.create_text(w // 2 + 18, int(top * 0.72), text="✕", fill=MUTED, font=font, tags=("btn", "close"))
+        c.tag_bind("shape", "<Button-1>", lambda _e: self._glitch_mode())
+        c.tag_bind("close", "<Button-1>", lambda _e: self.on_close())
+        c.tag_bind("btn", "<Enter>", lambda _e: c.itemconfigure("current", fill=TEXT))
+        c.tag_bind("btn", "<Leave>", lambda _e: c.itemconfigure("btn", fill=MUTED))
+        self._pulse_edge()
+
+    def _pulse_edge(self):
+        if not self._diamond:
+            return
+        self.edge.itemconfigure("edge", outline=random.choice(NEON))
+        self._edge_job = self.after(random.choice((180, 350, 700)), self._pulse_edge)
+
+    def _drag_start(self, e):
+        if "btn" not in self.edge.gettags("current"):
+            self._drag = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
+
+    def _drag_move(self, e):
+        if self._diamond and "btn" not in self.edge.gettags("current"):
+            self.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
 
     def _on_title_click(self, _e=None):
         now = time.monotonic()
