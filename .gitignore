@@ -14,3 +14,6 @@ debug/
 queue.json
 state.json
 *.log
+
+# своя музыка для пасхалки
+bedroom.*
