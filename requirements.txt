@@ -1,6 +1,5 @@
 playwright
 keyring
-numpy
-soundcard
+customtkinter
 pyinstaller
 pillow

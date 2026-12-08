@@ -10,6 +10,7 @@ dist/
 # личные данные: профиль браузера с сессией сайта, очередь, логи, записи
 chrome-profile/
 recordings/
+gui.log
 debug/
 queue.json
 state.json
