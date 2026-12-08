@@ -1,4 +1,3 @@
-# окружение и сборка
 .venv/
 __pycache__/
 *.pyc
@@ -6,16 +5,12 @@ build/
 dist/
 *.spec
 *.exe
-
-# личные данные: профиль браузера с сессией сайта, очередь, логи, записи
 chrome-profile/
 recordings/
-gui.log
 debug/
 queue.json
 state.json
 *.log
-
-# своя музыка для пасхалки
 bedroom.*
 shape.*
+background.*

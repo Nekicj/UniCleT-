@@ -1,39 +1,19 @@
+<p align="center"><img src="assets/banner.svg" width="100%" alt="uninet auto watcher"></p>
+
+<p align="center">
+<a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/Nekicj/UniNetAutoWatcher?style=flat-square&label=release&color=7c83ff&labelColor=07070b"></a>
+<img src="https://img.shields.io/badge/windows%20·%20linux%20·%20macos-07070b?style=flat-square&color=ff4fd8">
+<img src="https://img.shields.io/badge/license-PolyForm%20NC-07070b?style=flat-square&color=4ff0ff">
+</p>
+
+<p align="center"><b>лекции на uninet.kbtu.kz смотрят себя сами. ты — спишь.</b><br>
+<sub>✧ headless ✧ без звука ✧ ходит кругами до последней галочки ✧</sub></p>
+
 ```
- ░░▒▒▓▓██  u n i n e t   a u t o   w a t c h e r  ██▓▓▒▒░░
-```
-
-> лекции на uninet.kbtu.kz смотрят себя сами. ты — спишь.
-
-✧ без окна ✧ без звука ✧ до последней галочки ✧
-
----
-
-**что делает**
-- смотрит видео из course materials через твой аккаунт, в реальном времени
-- ходит кругами, пока у *каждого* видео на сайте не будет галочки
-- выкинуло из аккаунта / упал интернет / умер браузер → перезапуск, вход, дальше
-- закрыл программу → при следующем запуске очередь на месте
-- выбираешь предмет или «все предметы» → **старт**
-- при первом запуске спросит логин и пароль от uninet; «выйти» — сменить аккаунт
-
-**пароль**
-никуда не уходит. лежит в системном хранилище паролей *твоего* компа
-(windows credential manager / keychain / secret service) и вводится только на `key.kbtu.kz`.
-
-**скачать**
-→ [releases](../../releases) · win64 · win32 · linux · macos
-нужен установленный google chrome.
-
-**из исходников**
-```
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt
-.venv/Scripts/python gui.py
+скачал → запустил → логин/пароль uninet → предмет или «все» → [ старт ]
 ```
 
----
+пароль остаётся в хранилище паролей **твоего** компа и вводится только на `key.kbtu.kz`.
+нужен google chrome. `background.png` рядом с программой — свой фон в ромбе.
 
-`3:33 am` · в коде спрятаны пасхалки · ищи
-
-[PolyForm Noncommercial 1.0.0](LICENSE.md) — бери, пользуйся, меняй под себя. продавать нельзя.
-неофициально, с kbtu не связано. на свой страх и риск.
+<sub>[PolyForm Noncommercial 1.0.0](LICENSE.md) · не продавать · с kbtu не связано · 3:33</sub>

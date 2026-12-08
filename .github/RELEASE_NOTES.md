@@ -4,13 +4,12 @@
 
 лекции смотрят себя сами. ты — спишь.
 
-| файл | для кого |
+| файл | система |
 |---|---|
 | `UniNetAutoWatcher-win64.exe` | windows 10/11 |
-| `UniNetAutoWatcher-win32.exe` | старая 32-битная windows |
+| `UniNetAutoWatcher-win32.exe` | 32-битная windows |
 | `UniNetAutoWatcher-linux-x64.tar.gz` | linux |
-| `UniNetAutoWatcher-macos-arm64.zip` | mac на m1/m2/m3/m4 |
+| `UniNetAutoWatcher-macos-arm64.zip` | mac m1–m4 |
 
-нужен установленный **google chrome**. `.sha256` рядом — контрольные суммы.
-
-на mac: первый запуск через правый клик → «открыть» (приложение не подписано).
+нужен **google chrome**. при первом запуске спросит логин и пароль uninet.
+`.sha256` — контрольные суммы. на mac первый запуск: правый клик → «открыть».
