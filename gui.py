@@ -1,0 +1,882 @@
+"""
+Мини-GUI для lecture_recorder.
+
+Собираете очередь: «курс + с какой по какую неделю» или кнопка «Всё» (все курсы, все недели),
+жмёте «Старт» — и можно идти спать. Chrome работает без окна и без звука.
+
+Очередь идёт кругами, пока у каждого видео на сайте не появится галочка:
+каждый круг заново читает с сайта, что засчитано, и пересматривает остальное.
+После каждого видео сайт проверяется ещё раз. Сбои сайта/интернета и выход из аккаунта
+лечатся перезапуском браузера и новым входом. Очередь и адреса всех видео лежат в queue.json —
+если закрыть программу или выключить ПК, при следующем запуске очередь восстановится.
+Пока идёт очередь, компьютер не уходит в сон (экран гаснуть может).
+Переключатель «Записывать звук» выключен — видео просто смотрятся, без файлов.
+"""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import os
+import queue
+import re
+import threading
+import time
+import traceback
+from types import SimpleNamespace
+
+import customtkinter as ctk
+from playwright.async_api import async_playwright
+
+import lecture_recorder as lr
+
+# ---------------------------------------------------------------- палитра
+BG = "#12131f"
+CARD = "#1a1c2e"
+CARD_2 = "#222540"
+TEXT = "#e8e9f3"
+MUTED = "#8a8fb0"
+ACCENT = "#7c83ff"
+ACCENT_HOVER = "#6970f0"
+GREEN = "#3ecf8e"
+RED = "#ff6b6b"
+AMBER = "#e0b050"
+
+STATUS = {
+    "queued": ("в очереди", MUTED),
+    "watch": ("смотрится", ACCENT),
+    "site": ("✓ засчитано", GREEN),
+    "done": ("✓ записано", GREEN),
+    "error": ("не засчитано", RED),
+    "retry": ("повтор позже", AMBER),
+    "stopped": ("остановлено", AMBER),
+}
+DONE_STATUSES = ("site", "done")
+TODO_STATUSES = ("queued", "retry")
+
+GIVE_UP = 5                    # столько неудачных попыток на одно видео — потом оно пропускается
+BROWSER_MAX_AGE = 45 * 60      # браузер перезапускается не реже, чем раз в 45 минут
+ALL_WEEKS = 99                 # «по 99-ю» = все недели курса
+QUEUE_FILE = lr.ROOT / "queue.json"
+
+
+def short(e: BaseException) -> str:
+    return (str(e).splitlines() or [type(e).__name__])[0][:160]
+
+
+def find_video(wdata: dict, vid) -> dict | None:
+    return next((v for c in wdata.get("content", []) for v in (c.get("videos") or []) if v["id"] == vid), None)
+
+
+def save_queue(tasks, record: bool, plan=None) -> None:
+    """Очередь и список всех видео (с адресами) — на диск: незавершённая очередь восстановится при запуске."""
+    data = {
+        "record": record,
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "tasks": [{"course": {k: c[k] for k in ("id", "code", "name")}, "weeks": [min(wn), max(wn)]}
+                  for c, wn in tasks],
+        "videos": [{"course": lr.norm(c["code"]), "week": w["weekNumber"], "n": r["n"], "title": r["title"],
+                    "url": r.get("url"), "status": r["status"]}
+                   for c, w, items in (plan or []) for _, r in items],
+    }
+    try:
+        QUEUE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_queue() -> dict | None:
+    try:
+        return json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def clear_queue() -> None:
+    try:
+        QUEUE_FILE.unlink()
+    except OSError:
+        pass
+
+
+def keep_awake(on: bool) -> None:
+    """Не даёт Windows уснуть, пока идёт очередь (экран при этом может гаснуть)."""
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ================================================================ движок (отдельный поток)
+
+class Engine(threading.Thread):
+    """Держит Playwright и Chrome в своём потоке с собственным asyncio-циклом."""
+
+    def __init__(self, events: queue.Queue):
+        super().__init__(daemon=True)
+        self.ev = events
+        self.loop = asyncio.new_event_loop()
+        self.ready = threading.Event()
+        self.args = SimpleNamespace(show=False, gui=True, headless=True, method="tab", monitor=False,
+                                    mute=True, _login_failed=False)
+        self.busy = False
+        self.p = self.ctx = self.page = None
+        self.browser_born = 0.0
+        self.last_plan: dict = {}
+
+    def emit(self, *msg):
+        self.ev.put(msg)
+
+    def run(self):
+        asyncio.set_event_loop(self.loop)
+        self.ready.set()
+        self.loop.run_forever()
+
+    def submit(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    # ---- браузер
+    async def _open_browser(self):
+        if self.p is None:
+            self.p = await async_playwright().start()
+        self.ctx = await lr.launch_browser(self.p, show=False, mute=True, headless=True)
+        self.browser_born = time.monotonic()
+        self.sink = lr.ChunkSink()
+        self.store = getattr(self, "store", None) or lr.ApiStore()
+        await self.ctx.expose_binding("__lrChunk", self.sink.write)
+        self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
+        self.page.on("response", self.store.on_response)
+        await lr.ensure_logged_in(self.page, self.store, self.args)
+
+    async def _close_browser(self):
+        try:
+            if self.ctx:
+                await asyncio.wait_for(self.ctx.close(), 20)
+        except Exception:  # noqa: BLE001
+            # браузер завис или Playwright упал — начинаем с чистого листа
+            try:
+                await asyncio.wait_for(self.p.stop(), 10)
+            except Exception:  # noqa: BLE001
+                pass
+            self.p = None
+        self.ctx = self.page = None
+
+    async def browser_alive(self) -> bool:
+        try:
+            return bool(self.page) and not self.page.is_closed() and await self.page.evaluate("1") == 1
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def restart_browser(self, why: str = ""):
+        lr.log("Перезапускаю браузер" + (f" ({why})" if why else "") + "…")
+        await self._close_browser()
+        await self._open_browser()
+
+    async def _safe_restart(self, why: str = ""):
+        try:
+            await self.restart_browser(why)
+        except lr.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            lr.log(f"Браузер не запустился ({short(e)}) — попробую позже")
+
+    async def ensure_browser(self):
+        if self.ctx is None:
+            await self._open_browser()
+        elif not await self.browser_alive():
+            await self.restart_browser()
+
+    async def _pause(self, sec: float):
+        end = time.monotonic() + sec
+        while time.monotonic() < end and not lr.CANCEL.is_set():
+            await asyncio.sleep(1)
+
+    async def _retry(self, what: str, fn, waits=(10, 30, 60, 120, 300, 600)):
+        """Выполняет шаг; при сбое ждёт, перезапускает браузер (с новым входом на сайт) и пробует снова.
+        Ночью сессия сайта может «протухнуть» так, что страница открывается, но данные не грузятся, —
+        лечится только новым браузером."""
+        for i in range(len(waits) + 1):
+            try:
+                await self.ensure_browser()
+                return await fn()
+            except lr.Cancelled:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if i == len(waits) or lr.CANCEL.is_set():
+                    raise
+                lr.log(f"{what}: {short(e)} — повтор через {waits[i]} с с новым браузером")
+                await self._pause(waits[i])
+                if lr.CANCEL.is_set():
+                    raise lr.Cancelled()
+                await self._safe_restart()
+
+    async def _week(self, course, w, waits=(10, 30, 60, 120, 300, 600)):
+        return await self._retry(f"Неделя {w['weekNumber']}",
+                                 lambda: lr.open_week(self.page, self.store, self.args, course["id"], w), waits)
+
+    # ---- шаги
+    async def connect(self):
+        try:
+            self.emit("status", "Запуск браузера…", MUTED)
+            await self._retry("Подключение", self.ensure_browser)
+            lr.log(f"Подключено, курсов: {len(self.store.courses.get('courses', []))}")
+            self.emit("courses", self.store.courses.get("courses", []))
+            self.emit("status", "Готово", GREEN)
+        except BaseException as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.emit("fatal", f"Не удалось подключиться: {e}")
+
+    async def _course_weeks(self, cid: int, fresh: bool = False) -> list[dict]:
+        async def load():
+            if fresh or cid not in self.store.course:
+                for _ in range(2):
+                    self.store.course.pop(cid, None)
+                    await self.page.goto(f"{lr.BASE}/student/course-materials/{cid}/1", wait_until="domcontentloaded")
+                    await lr.wait_until(lambda: cid in self.store.course or lr.on_login_page(self.page.url), 40)
+                    if not lr.on_login_page(self.page.url):
+                        break
+                    await lr.ensure_logged_in(self.page, self.store, self.args)
+                if cid not in self.store.course:
+                    raise RuntimeError("сайт не отдал список недель")
+            return self.store.course[cid]["weeks"]
+
+        return await self._retry("Список недель", load, waits=(10, 60, 300))
+
+    async def load_course(self, cid: int):
+        try:
+            self.emit("status", "Загружаю недели…", MUTED)
+            weeks = await self._course_weeks(cid, fresh=True)
+            self.emit("weeks", cid, weeks)
+            self.emit("status", "Готово", GREEN)
+        except Exception as e:  # noqa: BLE001
+            self.emit("status", f"Ошибка: {short(e)}", RED)
+
+    # ---- очередь
+    @staticmethod
+    def _counted(v: dict, record: bool, state: dict) -> bool:
+        """Видео готово: сайт поставил галочку (и, если пишем звук, запись уже есть)."""
+        return bool(v.get("completed")) and (not record or lr.is_recorded(v, state))
+
+    def _status(self, v: dict, record: bool, state: dict, fails: dict) -> str:
+        if self._counted(v, record, state):
+            return "done" if record else "site"
+        n = fails.get(v["id"], 0)
+        return "error" if n >= GIVE_UP else "retry" if n else "queued"
+
+    async def run_queue(self, tasks: list[tuple[dict, list[int]]], record: bool):
+        """Круг за кругом: читает с сайта, у каких видео нет галочки, и смотрит их, пока галочки
+        не появятся у всех. Сбои сайта, интернета и выход из аккаунта лечатся перезапуском браузера
+        и новым входом. Видео, которое сайт не засчитал после GIVE_UP попыток, пропускается."""
+        self.busy = True
+        lr.CANCEL.clear()
+        keep_awake(True)
+        state = lr.load_state()
+        fails: dict = {}       # id видео (или ключ недели) -> число неудачных попыток
+        shown: set = set()     # что уже нарисовано в списке
+        self.last_plan = {}
+        self.emit("clear")
+        rnd = idle_rounds = 0
+        try:
+            while not lr.CANCEL.is_set():
+                rnd += 1
+                if rnd > 1:
+                    await self._safe_restart("новый круг")
+                plan, unread = await self._scan(tasks, record, state, fails, shown)
+                save_queue(tasks, record, plan)
+                todo = [r for *_, items in plan for _, r in items if r["status"] in ("queued", "retry")]
+                if lr.CANCEL.is_set() or (not todo and not unread):
+                    break
+                lr.log(f"Круг {rnd}: без галочки {len(todo)} видео"
+                       + (f", не прочитано недель: {unread}" if unread else ""))
+                progress = False
+                for course, w, items in plan:
+                    for v, r in items:
+                        if lr.CANCEL.is_set():
+                            break
+                        if r["status"] not in ("queued", "retry"):
+                            continue
+                        res = await self._watch_one(course, w, v, r, len(items), record, state)
+                        if res is True:
+                            progress = True
+                            fails.pop(v["id"], None)
+                        elif res is False:
+                            fails[v["id"]] = fails.get(v["id"], 0) + 1
+                            r["status"] = "error" if fails[v["id"]] >= GIVE_UP else "retry"
+                            self.emit("row", v["id"], r["status"])
+                    save_queue(tasks, record, plan)
+                if lr.CANCEL.is_set():
+                    break
+                if progress:
+                    idle_rounds = 0
+                else:
+                    idle_rounds += 1
+                    wait = min(300 * idle_rounds, 1800)
+                    lr.log(f"За круг ничего не засчиталось — жду {wait // 60} мин и пробую снова")
+                    self.emit("status", f"Жду {wait // 60} мин, потом снова", AMBER)
+                    await self._pause(wait)
+
+            errors = sum(1 for *_, items in self.last_plan.values() for _, r in items if r["status"] == "error")
+            if lr.CANCEL.is_set():
+                self.emit("status", "Остановлено", AMBER)
+            elif errors:
+                self.emit("status", f"Готово, сайт не засчитал: {errors}", AMBER)
+                lr.log(f"Готово. Не засчитано после {GIVE_UP} попыток: {errors} — запустите «Старт» ещё раз позже")
+            else:
+                self.emit("status", "Всё засчитано на сайте", GREEN)
+                lr.log("Готово: у всех видео из очереди стоит галочка на сайте")
+                clear_queue()
+        except lr.Cancelled:
+            self.emit("status", "Остановлено", AMBER)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.emit("status", f"Ошибка: {short(e)}", RED)
+        finally:
+            keep_awake(False)
+            self.busy = False
+            self.emit("idle")
+
+    async def _scan(self, tasks, record, state, fails, shown):
+        """Читает все недели очереди с сайта: какие видео есть и у каких стоит галочка."""
+        plan, unread = [], 0
+        for course, week_numbers in tasks:
+            if lr.CANCEL.is_set():
+                break
+            code = lr.norm(course["code"])
+            try:
+                weeks = [w for w in await self._course_weeks(course["id"], fresh=True)
+                         if w.get("unlocked") and w["weekNumber"] in week_numbers]
+            except lr.Cancelled:
+                raise
+            except Exception as e:  # noqa: BLE001
+                lr.log(f"✘ {code}: список недель не загрузился ({short(e)})")
+                unread += 1
+                continue
+            if course["id"] not in shown:
+                shown.add(course["id"])
+                self.emit("course_header", course)
+            for w in weeks:
+                if lr.CANCEL.is_set():
+                    break
+                key = ("week", course["id"], w["id"])
+                self.emit("status", f"Проверяю {code}, неделю {w['weekNumber']}…", MUTED)
+                try:
+                    wdata = await self._week(course, w, waits=(10, 60))
+                except lr.Cancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    fails[key] = fails.get(key, 0) + 1
+                    lr.log(f"✘ {code}, неделя {w['weekNumber']} не открылась ({short(e)}) — вернусь к ней позже")
+                    if fails[key] < GIVE_UP:
+                        unread += 1
+                    if key in self.last_plan:  # список видео помним с прошлого круга
+                        plan.append(self.last_plan[key])
+                    continue
+                fails.pop(key, None)
+                videos = [v for c in wdata.get("content", []) for v in (c.get("videos") or [])]
+                items = [(v, {"id": v["id"], "n": i, "dur": v.get("durationSec") or 0, "title": v["title"],
+                              "url": v.get("url"), "status": self._status(v, record, state, fails)})
+                         for i, v in enumerate(videos, 1)]
+                entry = (course, w, items)
+                self.last_plan[key] = entry
+                plan.append(entry)
+                if key in shown:
+                    for _, r in items:
+                        self.emit("row", r["id"], r["status"])
+                else:
+                    shown.add(key)
+                    self.emit("week_rows", course, w, [r for _, r in items])
+        return plan, unread
+
+    async def _watch_one(self, course, w, v, r, total, record, state):
+        """Смотрит одно видео и проверяет по сайту, засчитано ли оно.
+        True — галочка есть, False — нет (попробуем в следующем круге), None — остановлено."""
+        if time.monotonic() - self.browser_born > BROWSER_MAX_AGE:
+            await self._safe_restart("плановый, чтобы сессия сайта не протухла")
+        try:
+            # неделя открывается заново перед каждым видео: свежая страница и свежие галочки
+            fresh = find_video(await self._week(course, w), v["id"]) or v
+        except lr.Cancelled:
+            return None
+        except Exception as e:  # noqa: BLE001
+            lr.log(f"✘ неделя {w['weekNumber']} не открылась: {short(e)}")
+            return False
+        if self._counted(fresh, record, state):
+            r["status"] = "done" if record else "site"
+            self.emit("row", v["id"], r["status"])
+            return True
+
+        self.args.method = "tab" if record and not lr.is_recorded(fresh, state) else "none"
+        self.emit("row", v["id"], "watch")
+        self.emit("now", f"{lr.norm(course['code'])} · неделя {w['weekNumber']} · видео {r['n']} из {total}",
+                  w["theme"], v["id"], r["dur"])
+        self.emit("status", "Идёт запись" if self.args.method == "tab" else "Смотрю", ACCENT)
+        folder = lr.OUT_DIR / lr.safe_name(f"{lr.norm(course['code'])} {course['name']}") / lr.safe_name(
+            f"Неделя {w['weekNumber']:02d} — {w['theme']}")
+        out_base = folder / f"{r['n']:02d} - {lr.safe_name(v['title'], 60)}"
+        if self.args.method == "tab":
+            folder.mkdir(parents=True, exist_ok=True)
+        try:
+            path, method = await lr.process_video(self.page, self.store, self.args, course, w, fresh, out_base,
+                                                  self.sink)
+        except lr.Cancelled:
+            self.emit("row", v["id"], "stopped")
+            return None
+        except Exception as e:  # noqa: BLE001
+            lr.log(f"✘ {short(e)}")
+            await self._safe_restart("после сбоя")
+            return False
+        if path is not None:
+            state[str(v["id"])] = {
+                "file": str(path.relative_to(lr.ROOT)), "method": method,
+                "course": lr.norm(course["code"]), "week": w["weekNumber"], "title": v["title"],
+                "kinescope": v["url"], "durationSec": v.get("durationSec"),
+                "recorded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            lr.save_state(state)
+
+        # проверяем по сайту
+        try:
+            after = find_video(await self._week(course, w, waits=(10, 60)), v["id"]) or {}
+        except lr.Cancelled:
+            return None
+        except Exception:  # noqa: BLE001
+            after = {}
+        if self._counted(after, record, state):
+            lr.log("   ✓ сайт засчитал")
+            r["status"] = "done" if record else "site"
+            self.emit("row", v["id"], r["status"])
+            return True
+        if after:
+            lr.log(f"   сайт пока не засчитал (накоплено {after.get('cumulativeWatchSec')} из "
+                   f"{after.get('requiredSec')} с) — пересмотрю в следующем круге")
+        return False
+
+    async def shutdown(self):
+        try:
+            await self.ctx.close()
+            await self.p.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ================================================================ окно
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        self.title("Лекции KBTU")
+        self.geometry("580x760")
+        self.minsize(500, 600)
+        self.configure(fg_color=BG)
+
+        self.events: queue.Queue = queue.Queue()
+        self.engine = Engine(self.events)
+        self.engine.start()
+        self.engine.ready.wait()
+
+        self.courses: list[dict] = []
+        self.weeks_by_course: dict[int, list[dict]] = {}
+        self.tasks: list[tuple[dict, int, int]] = []   # (course, с, по)
+        self.rows: dict[int, dict] = {}
+        self.current: tuple | None = None
+        self.progress_t = 0.0
+
+        lr.LOG_HOOK = lambda m: self.events.put(("log", m))
+        lr.PROGRESS_HOOK = lambda vid, t, d: self.events.put(("progress", vid, t, d))
+        lr.CREDENTIALS_PROVIDER = self.ask_credentials
+
+        self._build()
+        self._restore_queue()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._pump)
+        self.engine.submit(self.engine.connect())
+
+    # ---------------------------------------------------------------- layout
+    def _menu(self, parent, **kw):
+        base = dict(font=self.f_body, dropdown_font=self.f_body, fg_color=CARD_2, button_color=CARD_2,
+                    button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD_2,
+                    dropdown_hover_color=ACCENT, corner_radius=10, height=34, state="disabled")
+        base.update(kw)
+        return ctk.CTkOptionMenu(parent, **base)
+
+    def _button(self, parent, text, cmd, primary=False, **kw):
+        base = dict(text=text, command=cmd, height=34, corner_radius=10,
+                    font=ctk.CTkFont("Segoe UI Semibold", 13) if primary else self.f_body,
+                    fg_color=ACCENT if primary else CARD_2, hover_color=ACCENT_HOVER if primary else "#2c3052",
+                    text_color="#ffffff" if primary else TEXT)
+        base.update(kw)
+        return ctk.CTkButton(parent, **base)
+
+    def _build(self):
+        self.f_small = ctk.CTkFont("Segoe UI", 12)
+        self.f_body = ctk.CTkFont("Segoe UI", 13)
+        self.f_mono = ctk.CTkFont("Consolas", 12)
+        self.f_bold = ctk.CTkFont("Segoe UI Semibold", 13)
+
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(16, 10))
+        ctk.CTkLabel(head, text="Лекции", font=ctk.CTkFont("Segoe UI Semibold", 20), text_color=TEXT).pack(side="left")
+        self.status_lbl = ctk.CTkLabel(head, text="●  Запуск…", font=self.f_small, text_color=MUTED)
+        self.status_lbl.pack(side="right")
+
+        # --- выбор задания
+        card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x", padx=20)
+        self.course_menu = self._menu(card, values=["загрузка…"], command=self.on_course)
+        self.course_menu.pack(fill="x", padx=14, pady=(14, 10))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(0, 14))
+        ctk.CTkLabel(row, text="Недели с", font=self.f_body, text_color=MUTED).pack(side="left")
+        self.from_menu = self._menu(row, values=["—"], width=66)
+        self.from_menu.pack(side="left", padx=8)
+        ctk.CTkLabel(row, text="по", font=self.f_body, text_color=MUTED).pack(side="left")
+        self.to_menu = self._menu(row, values=["—"], width=66)
+        self.to_menu.pack(side="left", padx=8)
+        self.add_btn = self._button(row, "+ В очередь", self.on_add, state="disabled", width=110)
+        self.add_btn.pack(side="right")
+        self.all_btn = self._button(row, "Всё", self.on_add_all, state="disabled", width=56)
+        self.all_btn.pack(side="right", padx=(0, 8))
+
+        # --- очередь
+        qcard = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        qcard.pack(fill="x", padx=20, pady=(12, 0))
+        qhead = ctk.CTkFrame(qcard, fg_color="transparent")
+        qhead.pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(qhead, text="Очередь", font=self.f_bold, text_color=TEXT).pack(side="left")
+        self.folder_btn = self._button(qhead, "Папка", self.open_folder, width=70)
+        self.folder_btn.pack(side="right")
+        self.start_btn = self._button(qhead, "Старт", self.on_start, primary=True, width=96, state="disabled")
+        self.start_btn.pack(side="right", padx=8)
+        self.record_var = ctk.BooleanVar(value=False)
+        self.record_sw = ctk.CTkSwitch(qhead, text="Записывать звук", variable=self.record_var, font=self.f_small,
+                                       text_color=MUTED, progress_color=ACCENT, button_color=TEXT,
+                                       fg_color=CARD_2, switch_width=34, switch_height=18)
+        self.record_sw.pack(side="right", padx=(0, 10))
+        self.queue_box = ctk.CTkFrame(qcard, fg_color="transparent")
+        self.queue_box.pack(fill="x", padx=14, pady=(2, 12))
+        self._render_queue()
+
+        # --- сейчас смотрится
+        now = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        now.pack(fill="x", padx=20, pady=12)
+        self.now_title = ctk.CTkLabel(now, text="Ничего не смотрится", font=self.f_body, text_color=TEXT, anchor="w")
+        self.now_title.pack(fill="x", padx=14, pady=(12, 0))
+        self.now_sub = ctk.CTkLabel(now, text="Добавьте задания в очередь и нажмите «Старт»", font=self.f_small,
+                                    text_color=MUTED, anchor="w")
+        self.now_sub.pack(fill="x", padx=14)
+        bar_row = ctk.CTkFrame(now, fg_color="transparent")
+        bar_row.pack(fill="x", padx=14, pady=(8, 12))
+        self.bar = ctk.CTkProgressBar(bar_row, height=6, corner_radius=3, fg_color=CARD_2, progress_color=ACCENT)
+        self.bar.set(0)
+        self.bar.pack(side="left", fill="x", expand=True)
+        self.now_time = ctk.CTkLabel(bar_row, text="", font=self.f_mono, text_color=MUTED, width=96, anchor="e")
+        self.now_time.pack(side="right")
+
+        # --- список видео
+        self.list = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=14,
+                                           scrollbar_button_color=CARD_2, scrollbar_button_hover_color=ACCENT)
+        self.list.pack(fill="both", expand=True, padx=20)
+        ctk.CTkLabel(self.list, text="Здесь появятся видео из очереди", font=self.f_small,
+                     text_color=MUTED).pack(pady=40)
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.pack(fill="x", padx=22, pady=(8, 14))
+        self.log_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED, anchor="w")
+        self.log_lbl.pack(side="left", fill="x", expand=True)
+        self.total_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED)
+        self.total_lbl.pack(side="right")
+
+    # ---------------------------------------------------------------- очередь
+    def _render_queue(self):
+        for w in self.queue_box.winfo_children():
+            w.destroy()
+        if not self.tasks:
+            ctk.CTkLabel(self.queue_box, text="Пусто — выберите курс и недели, нажмите «+ В очередь».\n"
+                                              "Без очереди «Старт» запустит текущий выбор.",
+                         font=self.f_small, text_color=MUTED, justify="left", anchor="w").pack(fill="x")
+            return
+        for i, (c, a, b) in enumerate(self.tasks):
+            line = ctk.CTkFrame(self.queue_box, fg_color=CARD_2, corner_radius=8)
+            line.pack(fill="x", pady=2)
+            ctk.CTkLabel(line, text=f"{i + 1}.", font=self.f_mono, text_color=MUTED, width=24).pack(side="left",
+                                                                                                padx=(8, 0))
+            ctk.CTkLabel(line, text=lr.norm(c["code"]), font=self.f_bold, text_color=TEXT).pack(side="left", padx=6)
+            span = "все недели" if (a, b) == (1, ALL_WEEKS) else f"недели {a}–{b}" if a != b else f"неделя {a}"
+            ctk.CTkLabel(line, text=span, font=self.f_body, text_color=MUTED).pack(side="left", padx=4)
+            rm = ctk.CTkButton(line, text="✕", width=28, height=26, corner_radius=6, fg_color="transparent",
+                               hover_color="#3a3d5c", text_color=MUTED, font=self.f_body,
+                               command=lambda k=i: self.on_remove(k))
+            rm.pack(side="right", padx=6, pady=4)
+            if self.engine.busy:
+                rm.configure(state="disabled")
+
+    def on_add(self):
+        c = self._selected_course()
+        try:
+            a, b = sorted((int(self.from_menu.get()), int(self.to_menu.get())))
+        except ValueError:
+            return
+        if c:
+            self.tasks.append((c, a, b))
+            self._render_queue()
+
+    def on_add_all(self):
+        """Все курсы, все открытые недели — до галочки у каждого видео."""
+        self.tasks = [(c, 1, ALL_WEEKS) for c in self.courses]
+        self._render_queue()
+        if self.tasks and not self.engine.busy:
+            self.start_btn.configure(state="normal")
+
+    def on_remove(self, k):
+        if not self.engine.busy and 0 <= k < len(self.tasks):
+            self.tasks.pop(k)
+            self._render_queue()
+
+    # ---------------------------------------------------------------- события из движка
+    def _pump(self):
+        try:
+            while True:
+                self._handle(*self.events.get_nowait())
+        except queue.Empty:
+            pass
+        self.after(100, self._pump)
+
+    def _handle(self, kind, *a):
+        if kind == "status":
+            self.status_lbl.configure(text=f"●  {a[0]}", text_color=a[1])
+        elif kind == "log":
+            self.log_lbl.configure(text=a[0].strip()[:80])
+        elif kind == "fatal":
+            self.status_lbl.configure(text="●  Ошибка", text_color=RED)
+            self.log_lbl.configure(text=a[0][:80])
+        elif kind == "courses":
+            self.courses = a[0]
+            names = [self._course_label(c) for c in self.courses]
+            if names:
+                self.course_menu.configure(values=names, state="normal")
+                self.course_menu.set(names[0])
+                self.all_btn.configure(state="normal")
+                if self.tasks:
+                    self.start_btn.configure(state="normal")
+                self.on_course(names[0])
+        elif kind == "weeks":
+            cid, weeks = a
+            self.weeks_by_course[cid] = weeks
+            sel = self._selected_course()
+            if sel and sel["id"] == cid:
+                self._fill_week_menus(weeks)
+        elif kind == "clear":
+            for w in self.list.winfo_children():
+                w.destroy()
+            self.rows.clear()
+        elif kind == "course_header":
+            c = a[0]
+            ctk.CTkLabel(self.list, text=f"{lr.norm(c['code'])}  ·  {c['name']}", font=self.f_bold,
+                         text_color=ACCENT, anchor="w").pack(fill="x", padx=8, pady=(12, 0))
+        elif kind == "week_rows":
+            self._add_week(*a)
+            self._update_total()
+        elif kind == "row":
+            self._set_row(a[0], a[1])
+            self._update_total()
+        elif kind == "now":
+            label, theme, vid, dur = a
+            self.current = (vid, dur)
+            self.progress_t = 0
+            self.now_title.configure(text=label)
+            self.now_sub.configure(text=theme)
+            self.bar.set(0)
+            self.now_time.configure(text=f"0:00 / {lr.fmt_t(dur)}")
+        elif kind == "progress":
+            vid, t, d = a
+            if self.current and self.current[0] == vid:
+                self.progress_t = t
+                d = d or self.current[1]
+                self.bar.set(min(1, t / d) if d else 0)
+                self.now_time.configure(text=f"{lr.fmt_t(t)} / {lr.fmt_t(d)}")
+                row = self.rows.get(vid)
+                if row:
+                    row["status_lbl"].configure(text=f"смотрится  {int(100 * t / d) if d else 0}%")
+                self._update_total()
+        elif kind == "idle":
+            self.current = None
+            self.start_btn.configure(text="Старт", fg_color=ACCENT, hover_color=ACCENT_HOVER, state="normal",
+                                     command=self.on_start)
+            for m in (self.course_menu, self.from_menu, self.to_menu, self.add_btn, self.all_btn, self.record_sw):
+                m.configure(state="normal")
+            self._render_queue()
+            self.now_title.configure(text="Ничего не смотрится")
+            self.now_sub.configure(text="Очередь пройдена. Можно добавить ещё." if not QUEUE_FILE.exists()
+                                   else "Очередь не закончена — «Старт» продолжит с видео без галочки.")
+            self.now_time.configure(text="")
+            self.bar.set(0)
+
+    def _fill_week_menus(self, weeks):
+        open_weeks = [w for w in weeks if w.get("unlocked")]
+        nums = [str(w["weekNumber"]) for w in open_weeks]
+        cur = next((str(w["weekNumber"]) for w in open_weeks if w.get("current")), nums[-1] if nums else "—")
+        state = "normal" if nums and not self.engine.busy else "disabled"
+        for m in (self.from_menu, self.to_menu):
+            m.configure(values=nums or ["—"], state=state)
+        self.from_menu.set(nums[0] if nums else "—")
+        self.to_menu.set(cur)
+        self.add_btn.configure(state=state)
+        if not self.engine.busy:
+            self.start_btn.configure(state="normal" if nums or self.tasks else "disabled")
+
+    # ---------------------------------------------------------------- список видео
+    def _add_week(self, course: dict, week: dict, rows: list[dict]):
+        hdr = ctk.CTkFrame(self.list, fg_color="transparent")
+        hdr.pack(fill="x", padx=6, pady=(8, 2))
+        ctk.CTkLabel(hdr, text=f"Неделя {week['weekNumber']}", font=self.f_bold, text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(hdr, text=f"  {week['theme'][:60]}", font=self.f_small, text_color=MUTED).pack(side="left")
+        if not rows:
+            ctk.CTkLabel(self.list, text="   видео нет", font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x")
+        for r in rows:
+            line = ctk.CTkFrame(self.list, fg_color=CARD_2, corner_radius=8)
+            line.pack(fill="x", padx=6, pady=2)
+            ctk.CTkLabel(line, text=f"{r['n']:>2}", font=self.f_mono, text_color=MUTED, width=28).pack(side="left",
+                                                                                                    padx=(8, 0))
+            title = r.get("title") or ""
+            if not title or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", title.strip()):
+                title = f"Видео {r['n']}"
+            title = title if len(title) <= 30 else title[:29] + "…"
+            ctk.CTkLabel(line, text=title, font=self.f_body, text_color=TEXT).pack(side="left", padx=6)
+            ctk.CTkLabel(line, text=lr.fmt_t(r["dur"]), font=self.f_mono, text_color=MUTED).pack(side="left", padx=6)
+            st = ctk.CTkLabel(line, text="", font=self.f_small, width=120, anchor="e")
+            st.pack(side="right", padx=10, pady=5)
+            self.rows[r["id"]] = {"status_lbl": st, "dur": r["dur"], "status": r["status"]}
+            self._set_row(r["id"], r["status"])
+
+    def _set_row(self, vid, status):
+        row = self.rows.get(vid)
+        if not row:
+            return
+        row["status"] = status
+        text, color = STATUS[status]
+        row["status_lbl"].configure(text=text, text_color=color)
+
+    def _update_total(self):
+        left = sum(r["dur"] for r in self.rows.values() if r["status"] in TODO_STATUSES)
+        if self.current:
+            left += max(0, self.current[1] - self.progress_t)
+        done = sum(1 for r in self.rows.values() if r["status"] in DONE_STATUSES)
+        eta = time.strftime("%H:%M", time.localtime(time.time() + left * 1.08 + 15)) if left else ""
+        self.total_lbl.configure(
+            text=(f"готово {done}/{len(self.rows)}  ·  осталось {lr.fmt_t(left)}"
+                  + (f"  ·  ≈ до {eta}" if eta and self.engine.busy else "")) if self.rows else "")
+
+    # ---------------------------------------------------------------- действия
+    @staticmethod
+    def _course_label(c):
+        name = c["name"] if len(c["name"]) < 46 else c["name"][:44] + "…"
+        return f"{lr.norm(c['code'])}  ·  {name}"
+
+    def _selected_course(self):
+        label = self.course_menu.get()
+        return next((c for c in self.courses if self._course_label(c) == label), None)
+
+    def on_course(self, _label):
+        c = self._selected_course()
+        if not c:
+            return
+        if c["id"] in self.weeks_by_course:
+            self._fill_week_menus(self.weeks_by_course[c["id"]])
+        elif not self.engine.busy:
+            for m in (self.from_menu, self.to_menu, self.add_btn):
+                m.configure(state="disabled")
+            self.engine.submit(self.engine.load_course(c["id"]))
+
+    def _restore_queue(self):
+        """Незавершённая очередь с прошлого запуска (например, после выключения ПК) — возвращаем в список."""
+        q = load_queue()
+        if not q or not q.get("tasks"):
+            return
+        self.tasks = [(t["course"], t["weeks"][0], t["weeks"][1]) for t in q["tasks"]]
+        self.record_var.set(bool(q.get("record")))
+        left = sum(1 for v in q.get("videos", []) if v.get("status") not in DONE_STATUSES)
+        self._render_queue()
+        self.now_sub.configure(text="Восстановлена незавершённая очередь"
+                                    + (f" (без галочки: {left} видео)" if left else "") + " — нажмите «Старт»")
+
+    def on_start(self):
+        tasks = list(self.tasks)
+        if not tasks:  # очередь пуста — берём текущий выбор
+            self.on_add()
+            tasks = list(self.tasks)
+        if not tasks:
+            return
+        self.start_btn.configure(text="Стоп", fg_color="#3a3d5c", hover_color=RED, command=self.on_stop)
+        for m in (self.course_menu, self.from_menu, self.to_menu, self.add_btn, self.all_btn):
+            m.configure(state="disabled")
+        self.engine.busy = True
+        self._render_queue()
+        self.record_sw.configure(state="disabled")
+        engine_tasks = [(c, list(range(a, b + 1))) for c, a, b in tasks]
+        record = bool(self.record_var.get())
+        save_queue(engine_tasks, record)
+        self.engine.submit(self.engine.run_queue(engine_tasks, record=record))
+
+    def on_stop(self):
+        lr.CANCEL.set()
+        self.start_btn.configure(text="Останавливаю…", state="disabled")
+
+    def open_folder(self):
+        lr.OUT_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(lr.OUT_DIR)
+
+    def ask_credentials(self):
+        """Вызывается из потока движка, если логин не сохранён: спрашиваем в окне и ждём ответа."""
+        result: dict = {}
+        done = threading.Event()
+        self.after(0, lambda: self._credentials_dialog(result, done))
+        done.wait()
+        return result.get("value")
+
+    def _credentials_dialog(self, result, done):
+        win = ctk.CTkToplevel(self)
+        win.title("Вход KBTU")
+        win.geometry("320x230")
+        win.configure(fg_color=BG)
+        win.transient(self)
+        win.grab_set()
+        ctk.CTkLabel(win, text="Вход в KBTU", font=ctk.CTkFont("Segoe UI Semibold", 16), text_color=TEXT).pack(
+            pady=(16, 8))
+        u = ctk.CTkEntry(win, placeholder_text="Логин", width=260, height=34, fg_color=CARD_2, border_width=0)
+        u.pack(pady=4)
+        p = ctk.CTkEntry(win, placeholder_text="Пароль", show="•", width=260, height=34, fg_color=CARD_2,
+                         border_width=0)
+        p.pack(pady=4)
+        ctk.CTkLabel(win, text="сохранится в Диспетчере учётных данных Windows", font=self.f_small,
+                     text_color=MUTED).pack()
+
+        def finish(ok):
+            if ok and u.get().strip() and p.get():
+                result["value"] = (u.get().strip(), p.get())
+            win.destroy()
+            done.set()
+
+        self._button(win, "Войти", lambda: finish(True), primary=True, width=260).pack(pady=10)
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        p.bind("<Return>", lambda _e: finish(True))
+        u.focus_set()
+
+    def on_close(self):
+        lr.CANCEL.set()
+        self.status_lbl.configure(text="●  Закрываю…", text_color=MUTED)
+        self.update()
+        try:
+            self.engine.submit(self.engine.shutdown()).result(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        self.destroy()
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.stdout is None:  # запуск через pythonw — пишем журнал в файл
+        sys.stdout = sys.stderr = open(lr.ROOT / "gui.log", "a", encoding="utf-8", buffering=1)
+    App().mainloop()

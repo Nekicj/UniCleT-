@@ -1,0 +1,16 @@
+# окружение и сборка
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+*.exe
+
+# личные данные: профиль браузера с сессией сайта, очередь, логи, записи
+chrome-profile/
+recordings/
+debug/
+queue.json
+state.json
+*.log

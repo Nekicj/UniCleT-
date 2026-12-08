@@ -1,0 +1,7 @@
+playwright
+keyring
+customtkinter
+numpy
+soundcard
+pyinstaller
+pillow
