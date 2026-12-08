@@ -7,8 +7,8 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" make_icon.py || goto :err
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onefile --windowed ^
-    --name UniNetAutoWatcher --icon icon.ico ^
-    --collect-data customtkinter ^
+    --name UniNetAutoWatcher --icon "%~dp0icon.ico" ^
+    --add-data "%~dp0icon.ico;." ^
     --exclude-module numpy --exclude-module soundcard --exclude-module PIL ^
     --distpath . --workpath build --specpath build ^
     gui.py || goto :err

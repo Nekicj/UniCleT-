@@ -1,6 +1,5 @@
 playwright
 keyring
-customtkinter
 numpy
 soundcard
 pyinstaller

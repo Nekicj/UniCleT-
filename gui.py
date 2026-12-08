@@ -15,7 +15,9 @@ import traceback
 import webbrowser
 from types import SimpleNamespace
 
-import customtkinter as ctk
+import tkinter as tk
+import tkinter.font as tkfont
+from pathlib import Path
 from playwright.async_api import async_playwright
 
 import lecture_recorder as lr
@@ -32,7 +34,8 @@ CYAN = "#4ff0ff"
 GREEN = "#b6ff4f"
 RED = "#ff3b6b"
 AMBER = "#ffd84f"
-FONT = "Consolas"
+LINE_TXT = "#4a3466"
+MONO = "Consolas" if sys.platform == "win32" else "Menlo" if sys.platform == "darwin" else "DejaVu Sans Mono"
 TITLE = "░▒▓ uninet auto watcher ▓▒░"
 
 STATUS = {
@@ -532,14 +535,150 @@ class Bedroom:
             self.proc = None
 
 
-class App(ctk.CTk):
+def dpi_aware() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
+def dark_titlebar(win) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        on = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def set_icon(win) -> None:
+    if sys.platform != "win32":
+        return
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    try:
+        win.iconbitmap(str(base / "icon.ico"))
+    except tk.TclError:
+        pass
+
+
+class Link(tk.Label):
+    def __init__(self, parent, text, command=None, color=TEXT, font=None):
+        super().__init__(parent, text=text, bg=BG, fg=color, font=font, cursor="hand2", padx=1, pady=0, bd=0)
+        self.command, self.color, self.on = command, color, True
+        self.bind("<Button-1>", lambda _e: self.on and self.command and self.command())
+        self.bind("<Enter>", lambda _e: self.on and self.configure(bg=self.color, fg=BG))
+        self.bind("<Leave>", lambda _e: self._paint())
+
+    def _paint(self):
+        self.configure(bg=BG, fg=self.color if self.on else MUTED, cursor="hand2" if self.on else "arrow")
+
+    def enable(self, on: bool = True):
+        self.on = on
+        self._paint()
+
+    def set(self, text=None, command=None, color=None):
+        if text is not None:
+            self.configure(text=text)
+        if command is not None:
+            self.command = command
+        if color is not None:
+            self.color = color
+        self._paint()
+
+
+class Selector(tk.Frame):
+    def __init__(self, parent, width: int, font, command=None):
+        super().__init__(parent, bg=BG)
+        self.values: list[str] = []
+        self.idx, self.width, self.font, self.command, self.on = 0, width, font, command, False
+        self.prev = Link(self, "‹", lambda: self._step(-1), CYAN, font)
+        self.label = Link(self, "", self._popup, TEXT, font)
+        self.next = Link(self, "›", lambda: self._step(1), CYAN, font)
+        for w in (self.prev, self.label, self.next):
+            w.pack(side="left")
+        self._show()
+
+    def get(self) -> str:
+        return self.values[self.idx] if self.values else "—"
+
+    def set(self, value: str):
+        if value in self.values:
+            self.idx = self.values.index(value)
+        self._show()
+
+    def load(self, values: list[str]):
+        self.values = list(values)
+        self.idx = min(self.idx, max(0, len(self.values) - 1))
+        self._show()
+
+    def enable(self, on: bool = True):
+        self.on = on and bool(self.values)
+        for w in (self.prev, self.label, self.next):
+            w.enable(self.on)
+
+    def _show(self):
+        v = self.get()
+        v = v if len(v) <= self.width else v[: self.width - 1] + "…"
+        self.label.set(text=f" {v.ljust(self.width)} ")
+
+    def _step(self, d: int):
+        if self.values:
+            self.idx = (self.idx + d) % len(self.values)
+            self._show()
+            if self.command:
+                self.command(self.get())
+
+    def _popup(self):
+        m = tk.Menu(self, tearoff=0, bg=CARD_2, fg=TEXT, activebackground=ACCENT, activeforeground=BG,
+                    font=self.font, bd=0, relief="flat")
+        for i, v in enumerate(self.values):
+            m.add_command(label=f" {v} ", command=lambda i=i: self._pick(i))
+        m.tk_popup(self.label.winfo_rootx(), self.label.winfo_rooty() + self.label.winfo_height())
+
+    def _pick(self, i: int):
+        self.idx = i
+        self._show()
+        if self.command:
+            self.command(self.get())
+
+
+class Toggle(Link):
+    def __init__(self, parent, text, font):
+        self.value, self.caption = False, text
+        super().__init__(parent, "", self._flip, MUTED, font)
+        self._render()
+
+    def _flip(self):
+        self.value = not self.value
+        self._render()
+
+    def _render(self):
+        self.set(text=f"[{'x' if self.value else ' '}] {self.caption}", color=ACCENT if self.value else MUTED)
+
+    def get(self) -> bool:
+        return self.value
+
+    def put(self, v: bool):
+        self.value = bool(v)
+        self._render()
+
+
+class App(tk.Tk):
     def __init__(self):
+        dpi_aware()
         super().__init__()
-        ctk.set_appearance_mode("dark")
+        self.k = self.winfo_fpixels("1i") / 96
         self.title("uninet auto watcher")
-        self.geometry("600x800")
-        self.minsize(520, 620)
-        self.configure(fg_color=BG)
+        self.geometry(f"{int(640 * self.k)}x{int(860 * self.k)}")
+        self.minsize(int(560 * self.k), int(640 * self.k))
+        self.configure(bg=BG)
+        set_icon(self)
 
         self.events: queue.Queue = queue.Queue()
         self.engine = Engine(self.events)
@@ -552,6 +691,7 @@ class App(ctk.CTk):
         self.rows: dict[int, dict] = {}
         self.current: tuple | None = None
         self.progress_t = 0.0
+        self.progress_d = 0.0
 
         lr.LOG_HOOK = lambda m: self.events.put(("log", m))
         lr.PROGRESS_HOOK = lambda vid, t, d: self.events.put(("progress", vid, t, d))
@@ -561,165 +701,194 @@ class App(ctk.CTk):
         self._clicks: list[float] = []
         self._glitched = False
         self._night_seen = ""
+        self._rules: list[tuple[tk.Label, str]] = []
+        self._cursor_on = True
         self.player = Bedroom()
 
         self._build()
+        dark_titlebar(self)
         self._restore_queue()
         self.bind("<KeyPress>", self._on_key)
+        self.bind("<Configure>", self._on_resize)
         self.after(20000, self._night_check)
         self.after(3000, self._ambient)
+        self.after(530, self._blink)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._pump)
         self.engine.submit(self.engine.connect())
 
-    def _menu(self, parent, **kw):
-        base = dict(font=self.f_body, dropdown_font=self.f_body, fg_color=CARD_2, button_color=CARD_2,
-                    button_hover_color=ACCENT_HOVER, text_color=TEXT, text_color_disabled=MUTED,
-                    dropdown_fg_color=CARD_2, dropdown_hover_color=ACCENT_HOVER, dropdown_text_color=TEXT,
-                    corner_radius=4, height=30, state="disabled")
-        base.update(kw)
-        return ctk.CTkOptionMenu(parent, **base)
-
-    def _button(self, parent, text, cmd, primary=False, **kw):
-        base = dict(text=text, command=cmd, height=30, corner_radius=4, border_width=1,
-                    font=self.f_bold if primary else self.f_body, fg_color="transparent",
-                    border_color=ACCENT if primary else LINE, hover_color=ACCENT_HOVER,
-                    text_color=ACCENT if primary else TEXT, text_color_disabled=MUTED)
-        base.update(kw)
-        return ctk.CTkButton(parent, **base)
-
-    def _card(self, **pack):
-        card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=4, border_width=1, border_color=LINE)
-        card.pack(fill="x", padx=18, **pack)
-        return card
-
-    def _tag(self, parent, text):
-        return ctk.CTkLabel(parent, text=f"[ {text} ]", font=self.f_small, text_color=CYAN, anchor="w")
-
     def _build(self):
-        self.f_small = ctk.CTkFont(FONT, 11)
-        self.f_body = ctk.CTkFont(FONT, 12)
-        self.f_mono = ctk.CTkFont(FONT, 12)
-        self.f_bold = ctk.CTkFont(FONT, 12, "bold")
+        self.f = tkfont.Font(family=MONO, size=10)
+        self.fb = tkfont.Font(family=MONO, size=10, weight="bold")
+        self.fs = tkfont.Font(family=MONO, size=9)
+        self.ft = tkfont.Font(family=MONO, size=13, weight="bold")
+        self.cw = self.f.measure("─")
+        px = int(16 * self.k)
 
-        head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", padx=20, pady=(14, 8))
-        brand = ctk.CTkFrame(head, fg_color="transparent")
-        brand.pack(side="left")
-        self.title_lbl = ctk.CTkLabel(brand, text=TITLE, font=ctk.CTkFont(FONT, 17, "bold"), text_color=ACCENT,
-                                      anchor="w")
-        self.title_lbl.pack(anchor="w")
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=px, pady=(int(14 * self.k), 0))
+        self.title_lbl = tk.Label(head, text=TITLE, font=self.ft, bg=BG, fg=ACCENT, cursor="hand2")
+        self.title_lbl.pack(side="left")
         self.title_lbl.bind("<Button-1>", self._on_title_click)
-        ctk.CTkLabel(brand, text="   lectures watch themselves", font=self.f_small, text_color=MUTED,
-                     anchor="w").pack(anchor="w")
-        self.status_lbl = ctk.CTkLabel(head, text="● запуск…", font=self.f_small, text_color=MUTED)
-        self.status_lbl.pack(side="right", anchor="n", pady=(4, 0))
+        self.status_lbl = tk.Label(head, text="● запуск…", font=self.fs, bg=BG, fg=MUTED)
+        self.status_lbl.pack(side="right")
+        tk.Label(self, text="    lectures watch themselves", font=self.fs, bg=BG, fg=MUTED, anchor="w").pack(
+            fill="x", padx=px)
 
-        card = self._card()
-        self._tag(card, "курс").pack(fill="x", padx=12, pady=(8, 4))
-        self.course_menu = self._menu(card, values=["загрузка…"], command=self.on_course)
-        self.course_menu.pack(fill="x", padx=12, pady=(0, 8))
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=12, pady=(0, 12))
-        ctk.CTkLabel(row, text="недели", font=self.f_body, text_color=MUTED).pack(side="left")
-        self.from_menu = self._menu(row, values=["—"], width=62)
-        self.from_menu.pack(side="left", padx=6)
-        ctk.CTkLabel(row, text="→", font=self.f_body, text_color=MUTED).pack(side="left")
-        self.to_menu = self._menu(row, values=["—"], width=62)
-        self.to_menu.pack(side="left", padx=6)
-        self.add_btn = self._button(row, "[ + в очередь ]", self.on_add, state="disabled", width=124)
+        self._rule("курс", px)
+        row = self._line(px)
+        self._txt(row, "> курс    ", MUTED)
+        self.course_sel = Selector(row, 44, self.f, self.on_course)
+        self.course_sel.pack(side="left")
+        row = self._line(px)
+        self._txt(row, "> недели  ", MUTED)
+        self.from_sel = Selector(row, 2, self.f)
+        self.from_sel.pack(side="left")
+        self._txt(row, " → ", MUTED)
+        self.to_sel = Selector(row, 2, self.f)
+        self.to_sel.pack(side="left")
+        self.add_btn = Link(row, "[ + в очередь ]", self.on_add, ACCENT, self.f)
         self.add_btn.pack(side="right")
-        self.all_btn = self._button(row, "[ всё ]", self.on_add_all, state="disabled", width=64)
-        self.all_btn.pack(side="right", padx=(0, 8))
+        self.all_btn = Link(row, "[ всё ]", self.on_add_all, CYAN, self.f)
+        self.all_btn.pack(side="right", padx=(0, int(10 * self.k)))
 
-        qcard = self._card(pady=(10, 0))
-        qhead = ctk.CTkFrame(qcard, fg_color="transparent")
-        qhead.pack(fill="x", padx=12, pady=(8, 4))
-        self._tag(qhead, "очередь").pack(side="left")
-        self.folder_btn = self._button(qhead, "[ папка ]", self.open_folder, width=76)
-        self.folder_btn.pack(side="right")
-        self.start_btn = self._button(qhead, "[ старт ]", self.on_start, primary=True, width=92, state="disabled")
-        self.start_btn.pack(side="right", padx=8)
-        self.record_var = ctk.BooleanVar(value=False)
-        self.record_sw = ctk.CTkSwitch(qhead, text="звук в файл", variable=self.record_var, font=self.f_small,
-                                       text_color=MUTED, progress_color=ACCENT, button_color=TEXT,
-                                       button_hover_color=ACCENT, fg_color=CARD_2, switch_width=30,
-                                       switch_height=14)
-        self.record_sw.pack(side="right", padx=(0, 8))
-        self.queue_box = ctk.CTkFrame(qcard, fg_color="transparent")
-        self.queue_box.pack(fill="x", padx=12, pady=(2, 10))
+        self._rule("очередь", px)
+        self.queue_box = tk.Frame(self, bg=BG)
+        self.queue_box.pack(fill="x", padx=px)
+        row = self._line(px)
+        self.start_btn = Link(row, "[ старт ]", self.on_start, ACCENT, self.fb)
+        self.start_btn.pack(side="left")
+        self.folder_btn = Link(row, "[ папка ]", self.open_folder, TEXT, self.f)
+        self.folder_btn.pack(side="left", padx=int(10 * self.k))
+        self.record_sw = Toggle(row, "звук в файл", self.f)
+        self.record_sw.pack(side="right")
         self._render_queue()
 
-        now = self._card(pady=10)
-        self._tag(now, "сейчас").pack(fill="x", padx=12, pady=(8, 2))
-        self.now_title = ctk.CTkLabel(now, text="ничего не смотрится", font=self.f_bold, text_color=TEXT,
-                                      anchor="w")
-        self.now_title.pack(fill="x", padx=12)
-        self.now_sub = ctk.CTkLabel(now, text="добавь задания в очередь и жми [ старт ]", font=self.f_small,
-                                    text_color=MUTED, anchor="w")
-        self.now_sub.pack(fill="x", padx=12)
-        bar_row = ctk.CTkFrame(now, fg_color="transparent")
-        bar_row.pack(fill="x", padx=12, pady=(6, 10))
-        self.bar = ctk.CTkProgressBar(bar_row, height=4, corner_radius=0, fg_color=CARD_2, progress_color=CYAN)
-        self.bar.set(0)
-        self.bar.pack(side="left", fill="x", expand=True)
-        self.now_time = ctk.CTkLabel(bar_row, text="", font=self.f_mono, text_color=MUTED, width=96, anchor="e")
-        self.now_time.pack(side="right")
+        self._rule("сейчас", px)
+        self.now_title = self._txt(self._line(px), "ничего не смотрится", TEXT, self.fb)
+        self.now_sub = self._txt(self._line(px), "добавь задания в очередь и жми [ старт ]", MUTED, self.fs)
+        row = self._line(px)
+        self.bar_lbl = self._txt(row, "", CYAN)
+        self.now_time = self._txt(row, "", MUTED)
+        self.now_time.pack_configure(side="right")
+        self._draw_bar(0)
 
-        box = ctk.CTkFrame(self, fg_color=CARD, corner_radius=4, border_width=1, border_color=LINE)
-        box.pack(fill="both", expand=True, padx=18)
-        self._tag(box, "видео").pack(fill="x", padx=12, pady=(8, 0))
-        self.list = ctk.CTkScrollableFrame(box, fg_color=CARD, corner_radius=0, scrollbar_button_color=LINE,
-                                           scrollbar_button_hover_color=ACCENT)
-        self.list.pack(fill="both", expand=True, padx=4, pady=(0, 6))
-        ctk.CTkLabel(self.list, text="░ здесь появятся видео из очереди ░", font=self.f_small,
-                     text_color=MUTED).pack(pady=40)
+        self._rule("видео", px)
+        self.list = self._textbox(px, expand=True)
+        self._write(self.list, [("  ░ здесь появятся видео из очереди ░\n", "muted")])
 
-        foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.pack(fill="x", padx=20, pady=(6, 12))
-        self.log_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=MUTED, anchor="w")
-        self.log_lbl.pack(side="left", fill="x", expand=True)
-        self.total_lbl = ctk.CTkLabel(foot, text="", font=self.f_small, text_color=CYAN)
-        self.total_lbl.pack(side="right")
+        self._rule("лог", px)
+        self.console = self._textbox(px, height=6)
+        row = self._line(px)
+        self.prompt = self._txt(row, "> █", ACCENT)
+        self.total_lbl = self._txt(row, "", CYAN, self.fs)
+        self.total_lbl.pack_configure(side="right")
+        tk.Frame(self, bg=BG, height=int(10 * self.k)).pack()
+
+    def _rule(self, title: str, px: int):
+        lbl = tk.Label(self, text="", font=self.f, bg=BG, fg=LINE_TXT, anchor="w")
+        lbl.pack(fill="x", padx=px, pady=(int(10 * self.k), int(2 * self.k)))
+        self._rules.append((lbl, title))
+
+    def _on_resize(self, e):
+        if e.widget is not self:
+            return
+        n = max(10, int((e.width - 32 * self.k) / self.cw) - 1)
+        for lbl, title in self._rules:
+            head = f"┌─ {title} "
+            lbl.configure(text=head + "─" * max(3, n - len(head)))
+        self._draw_bar(self.progress_t / self.progress_d if self.progress_d else 0)
+
+    def _line(self, px: int):
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", padx=px, pady=int(1 * self.k))
+        return row
+
+    def _txt(self, parent, text, color, font=None):
+        lbl = tk.Label(parent, text=text, font=font or self.f, bg=BG, fg=color, anchor="w", padx=0, pady=0)
+        lbl.pack(side="left")
+        return lbl
+
+    def _textbox(self, px: int, height: int = 10, expand: bool = False):
+        t = tk.Text(self, height=height, bg=BG, fg=TEXT, font=self.f, bd=0, highlightthickness=0, wrap="none",
+                    cursor="arrow", selectbackground=ACCENT_HOVER, insertwidth=0, padx=0, pady=0,
+                    spacing1=int(2 * self.k))
+        for tag, color in (("muted", MUTED), ("cyan", CYAN), ("accent", ACCENT), ("green", GREEN),
+                           ("red", RED), ("amber", AMBER), ("text", TEXT)):
+            t.tag_configure(tag, foreground=color)
+        t.tag_configure("bold", font=self.fb)
+        t.pack(fill="both" if expand else "x", expand=expand, padx=px)
+        t.configure(state="disabled")
+        return t
+
+    @staticmethod
+    def _write(t: tk.Text, parts, at: str = "end"):
+        t.configure(state="normal")
+        for text, *tags in parts:
+            t.insert(at, text, tuple(tags))
+        t.configure(state="disabled")
+
+    def _draw_bar(self, frac: float):
+        w = self.winfo_width() if self.winfo_width() > 50 else int(640 * self.k)
+        n = max(10, int((w - 32 * self.k) / self.cw) - 16)
+        k = int(round(n * max(0.0, min(1.0, frac))))
+        self.bar_lbl.configure(text="▓" * k + "░" * (n - k))
+
+    def log(self, msg: str, tag: str | None = None):
+        msg = msg.strip()
+        if not msg:
+            return
+        if tag is None:
+            tag = ("green" if msg.startswith(("✓", "✔", "Готово")) else "red" if msg.startswith("✘")
+                   else "amber" if "повтор" in msg or "Перезапуск" in msg else "accent" if self._glitched else "text")
+        self.console.configure(state="normal")
+        self.console.insert("end", time.strftime("%H:%M:%S "), ("muted",))
+        self.console.insert("end", msg + "\n", (tag,))
+        lines = int(self.console.index("end-1c").split(".")[0])
+        if lines > 400:
+            self.console.delete("1.0", f"{lines - 400}.0")
+        self.console.configure(state="disabled")
+        self.console.see("end")
+
+    def _blink(self):
+        self._cursor_on = not self._cursor_on
+        self.prompt.configure(text="> █" if self._cursor_on else ">  ")
+        self.after(530, self._blink)
 
     def _render_queue(self):
         for w in self.queue_box.winfo_children():
             w.destroy()
         if not self.tasks:
-            ctk.CTkLabel(self.queue_box, text="пусто. выбери курс и недели → [ + в очередь ]\n"
-                                              "или [ всё ] — все курсы целиком",
-                         font=self.f_small, text_color=MUTED, justify="left", anchor="w").pack(fill="x")
+            tk.Label(self.queue_box, text="  пусто. выбери курс и недели → [ + в очередь ]  или [ всё ]",
+                     font=self.f, bg=BG, fg=MUTED, anchor="w").pack(fill="x")
             return
         for i, (c, a, b) in enumerate(self.tasks):
-            line = ctk.CTkFrame(self.queue_box, fg_color=CARD_2, corner_radius=3)
-            line.pack(fill="x", pady=2)
-            ctk.CTkLabel(line, text=f"{i + 1:02d}", font=self.f_mono, text_color=MUTED, width=26).pack(
-                side="left", padx=(8, 0))
-            ctk.CTkLabel(line, text=lr.norm(c["code"]), font=self.f_bold, text_color=TEXT).pack(side="left", padx=6)
+            row = tk.Frame(self.queue_box, bg=BG)
+            row.pack(fill="x")
             span = "все недели" if (a, b) == (1, ALL_WEEKS) else f"недели {a}–{b}" if a != b else f"неделя {a}"
-            ctk.CTkLabel(line, text=span, font=self.f_body, text_color=MUTED).pack(side="left", padx=4)
-            rm = ctk.CTkButton(line, text="✕", width=26, height=24, corner_radius=3, fg_color="transparent",
-                               hover_color=ACCENT_HOVER, text_color=MUTED, font=self.f_body,
-                               command=lambda k=i: self.on_remove(k))
-            rm.pack(side="right", padx=6, pady=3)
-            if self.engine.busy:
-                rm.configure(state="disabled")
+            self._txt(row, f"  {i + 1:02d}  ", MUTED)
+            self._txt(row, f"{lr.norm(c['code']):<10}", TEXT, self.fb)
+            self._txt(row, span, MUTED)
+            rm = Link(row, "[x]", lambda k=i: self.on_remove(k), RED, self.f)
+            rm.pack(side="right")
+            rm.enable(not self.engine.busy)
 
     def on_add(self):
         c = self._selected_course()
         try:
-            a, b = sorted((int(self.from_menu.get()), int(self.to_menu.get())))
+            a, b = sorted((int(self.from_sel.get()), int(self.to_sel.get())))
         except ValueError:
             return
         if c:
             self.tasks.append((c, a, b))
             self._render_queue()
+            self.start_btn.enable(not self.engine.busy)
 
     def on_add_all(self):
         self.tasks = [(c, 1, ALL_WEEKS) for c in self.courses]
         self._render_queue()
         if self.tasks and not self.engine.busy:
-            self.start_btn.configure(state="normal")
+            self.start_btn.enable(True)
 
     def on_remove(self, k):
         if not self.engine.busy and 0 <= k < len(self.tasks):
@@ -734,27 +903,28 @@ class App(ctk.CTk):
             pass
         self.after(100, self._pump)
 
-    def _log_color(self):
-        return ACCENT if self._glitched else MUTED
+    def _controls(self, on: bool):
+        for w in (self.course_sel, self.from_sel, self.to_sel, self.add_btn, self.all_btn, self.record_sw):
+            w.enable(on)
 
     def _handle(self, kind, *a):
         if kind == "status":
             text = a[0][:1].lower() + a[0][1:]
-            self.status_lbl.configure(text=f"● {text}", text_color=a[1])
+            self.status_lbl.configure(text=f"● {text}", fg=a[1])
         elif kind == "log":
-            self.log_lbl.configure(text="› " + a[0].strip()[:78], text_color=self._log_color())
+            self.log(a[0])
         elif kind == "fatal":
-            self.status_lbl.configure(text="● ошибка", text_color=RED)
-            self.log_lbl.configure(text="› " + a[0][:78])
+            self.status_lbl.configure(text="● ошибка", fg=RED)
+            self.log(a[0], "red")
         elif kind == "courses":
             self.courses = a[0]
             names = [self._course_label(c) for c in self.courses]
             if names:
-                self.course_menu.configure(values=names, state="normal")
-                self.course_menu.set(names[0])
-                self.all_btn.configure(state="normal")
-                if self.tasks:
-                    self.start_btn.configure(state="normal")
+                self.course_sel.load(names)
+                self.course_sel.enable(not self.engine.busy)
+                self.all_btn.enable(not self.engine.busy)
+                if self.tasks and not self.engine.busy:
+                    self.start_btn.enable(True)
                 self.on_course(names[0])
         elif kind == "weeks":
             cid, weeks = a
@@ -763,13 +933,13 @@ class App(ctk.CTk):
             if sel and sel["id"] == cid:
                 self._fill_week_menus(weeks)
         elif kind == "clear":
-            for w in self.list.winfo_children():
-                w.destroy()
+            self.list.configure(state="normal")
+            self.list.delete("1.0", "end")
+            self.list.configure(state="disabled")
             self.rows.clear()
         elif kind == "course_header":
             c = a[0]
-            ctk.CTkLabel(self.list, text=f"▓▒░ {lr.norm(c['code'])} · {c['name'].lower()}", font=self.f_bold,
-                         text_color=ACCENT, anchor="w").pack(fill="x", padx=8, pady=(12, 0))
+            self._write(self.list, [(f"\n▓▒░ {lr.norm(c['code'])} · {c['name'].lower()}\n", "accent", "bold")])
         elif kind == "week_rows":
             self._add_week(*a)
             self._update_total()
@@ -779,80 +949,81 @@ class App(ctk.CTk):
         elif kind == "now":
             label, theme, vid, dur = a
             self.current = (vid, dur)
-            self.progress_t = 0
+            self.progress_t, self.progress_d = 0, dur
             self.now_title.configure(text=label.lower())
             self.now_sub.configure(text=theme.lower())
-            self.bar.set(0)
+            self._draw_bar(0)
             self.now_time.configure(text=f"0:00 / {lr.fmt_t(dur)}")
         elif kind == "progress":
             vid, t, d = a
             if self.current and self.current[0] == vid:
-                self.progress_t = t
                 d = d or self.current[1]
-                self.bar.set(min(1, t / d) if d else 0)
+                self.progress_t, self.progress_d = t, d
+                self._draw_bar(t / d if d else 0)
                 self.now_time.configure(text=f"{lr.fmt_t(t)} / {lr.fmt_t(d)}")
-                row = self.rows.get(vid)
-                if row:
-                    row["status_lbl"].configure(text=f"▓ смотрится {int(100 * t / d) if d else 0}%")
+                self._set_row(vid, "watch", f"▓ смотрится {int(100 * t / d) if d else 0}%")
                 self._update_total()
         elif kind == "idle":
             self.current = None
-            self.start_btn.configure(text="[ старт ]", border_color=ACCENT, text_color=ACCENT, state="normal",
-                                     command=self.on_start)
-            for m in (self.course_menu, self.from_menu, self.to_menu, self.add_btn, self.all_btn, self.record_sw):
-                m.configure(state="normal")
+            self.progress_t = self.progress_d = 0
+            self.start_btn.set(text="[ старт ]", command=self.on_start, color=ACCENT)
+            self.start_btn.enable(True)
+            self._controls(True)
             self._render_queue()
             self.now_title.configure(text="ничего не смотрится")
             self.now_sub.configure(text="очередь пройдена ✧ можно добавить ещё" if not QUEUE_FILE.exists()
                                    else "очередь не закончена — [ старт ] продолжит с видео без галочки")
             self.now_time.configure(text="")
-            self.bar.set(0)
+            self._draw_bar(0)
 
     def _fill_week_menus(self, weeks):
         open_weeks = [w for w in weeks if w.get("unlocked")]
-        nums = [str(w["weekNumber"]) for w in open_weeks]
-        cur = next((str(w["weekNumber"]) for w in open_weeks if w.get("current")), nums[-1] if nums else "—")
-        state = "normal" if nums and not self.engine.busy else "disabled"
-        for m in (self.from_menu, self.to_menu):
-            m.configure(values=nums or ["—"], state=state)
-        self.from_menu.set(nums[0] if nums else "—")
-        self.to_menu.set(cur)
-        self.add_btn.configure(state=state)
+        nums = [f"{w['weekNumber']:02d}" for w in open_weeks]
+        cur = next((f"{w['weekNumber']:02d}" for w in open_weeks if w.get("current")), nums[-1] if nums else "—")
+        on = bool(nums) and not self.engine.busy
+        for s in (self.from_sel, self.to_sel):
+            s.load(nums)
+            s.enable(on)
+        self.from_sel.set(nums[0] if nums else "—")
+        self.to_sel.set(cur)
+        self.add_btn.enable(on)
         if not self.engine.busy:
-            self.start_btn.configure(state="normal" if nums or self.tasks else "disabled")
+            self.start_btn.enable(bool(nums or self.tasks))
 
     def _add_week(self, course: dict, week: dict, rows: list[dict]):
-        hdr = ctk.CTkFrame(self.list, fg_color="transparent")
-        hdr.pack(fill="x", padx=6, pady=(10, 2))
-        ctk.CTkLabel(hdr, text=f"── неделя {week['weekNumber']:02d}", font=self.f_bold, text_color=CYAN).pack(
-            side="left")
-        ctk.CTkLabel(hdr, text=f"  {week['theme'][:56].lower()}", font=self.f_small, text_color=MUTED).pack(
-            side="left")
+        parts = [(f"── неделя {week['weekNumber']:02d}", "cyan", "bold"),
+                 (f"  {week['theme'][:56].lower()}\n", "muted")]
         if not rows:
-            ctk.CTkLabel(self.list, text="   видео нет", font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x")
+            parts.append(("   видео нет\n", "muted"))
+        self._write(self.list, parts)
         for r in rows:
-            line = ctk.CTkFrame(self.list, fg_color=CARD_2, corner_radius=3)
-            line.pack(fill="x", padx=6, pady=2)
-            ctk.CTkLabel(line, text=f"{r['n']:02d}", font=self.f_mono, text_color=MUTED, width=26).pack(
-                side="left", padx=(8, 0))
             title = r.get("title") or ""
             if not title or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", title.strip()):
                 title = f"видео {r['n']}"
-            title = title if len(title) <= 30 else title[:29] + "…"
-            ctk.CTkLabel(line, text=title, font=self.f_body, text_color=TEXT).pack(side="left", padx=6)
-            ctk.CTkLabel(line, text=lr.fmt_t(r["dur"]), font=self.f_mono, text_color=MUTED).pack(side="left", padx=6)
-            st = ctk.CTkLabel(line, text="", font=self.f_small, width=130, anchor="e")
-            st.pack(side="right", padx=10, pady=4)
-            self.rows[r["id"]] = {"status_lbl": st, "dur": r["dur"], "status": r["status"]}
+            title = title if len(title) <= 28 else title[:27] + "…"
+            self._write(self.list, [(f"  {r['n']:02d}  ", "muted"), (f"{title:<29}", "text"),
+                                    (f"{lr.fmt_t(r['dur']):>6}   ", "muted")])
+            self.list.configure(state="normal")
+            self.list.mark_set(f"m{r['id']}", "end-1c")
+            self.list.mark_gravity(f"m{r['id']}", "left")
+            self.list.insert("end", "\n")
+            self.list.configure(state="disabled")
+            self.rows[r["id"]] = {"dur": r["dur"], "status": r["status"]}
             self._set_row(r["id"], r["status"])
 
-    def _set_row(self, vid, status):
+    def _set_row(self, vid, status, text: str | None = None):
         row = self.rows.get(vid)
         if not row:
             return
         row["status"] = status
-        text, color = STATUS[status]
-        row["status_lbl"].configure(text=text, text_color=color)
+        label, color = STATUS[status]
+        tag = {MUTED: "muted", CYAN: "cyan", GREEN: "green", RED: "red", AMBER: "amber"}.get(color, "text")
+        mark = f"m{vid}"
+        t = self.list
+        t.configure(state="normal")
+        t.delete(mark, f"{mark} lineend")
+        t.insert(mark, text or label, (tag,))
+        t.configure(state="disabled")
 
     def _update_total(self):
         left = sum(r["dur"] for r in self.rows.values() if r["status"] in TODO_STATUSES)
@@ -866,11 +1037,10 @@ class App(ctk.CTk):
 
     @staticmethod
     def _course_label(c):
-        name = c["name"] if len(c["name"]) < 46 else c["name"][:44] + "…"
-        return f"{lr.norm(c['code'])} · {name}"
+        return f"{lr.norm(c['code'])} · {c['name'].lower()}"
 
     def _selected_course(self):
-        label = self.course_menu.get()
+        label = self.course_sel.get()
         return next((c for c in self.courses if self._course_label(c) == label), None)
 
     def on_course(self, _label):
@@ -880,8 +1050,8 @@ class App(ctk.CTk):
         if c["id"] in self.weeks_by_course:
             self._fill_week_menus(self.weeks_by_course[c["id"]])
         elif not self.engine.busy:
-            for m in (self.from_menu, self.to_menu, self.add_btn):
-                m.configure(state="disabled")
+            for w in (self.from_sel, self.to_sel, self.add_btn):
+                w.enable(False)
             self.engine.submit(self.engine.load_course(c["id"]))
 
     def _restore_queue(self):
@@ -889,7 +1059,7 @@ class App(ctk.CTk):
         if not q or not q.get("tasks"):
             return
         self.tasks = [(t["course"], t["weeks"][0], t["weeks"][1]) for t in q["tasks"]]
-        self.record_var.set(bool(q.get("record")))
+        self.record_sw.put(bool(q.get("record")))
         left = sum(1 for v in q.get("videos", []) if v.get("status") not in DONE_STATUSES)
         self._render_queue()
         self.now_sub.configure(text="очередь восстановлена"
@@ -902,20 +1072,19 @@ class App(ctk.CTk):
             tasks = list(self.tasks)
         if not tasks:
             return
-        self.start_btn.configure(text="[ стоп ]", border_color=RED, text_color=RED, command=self.on_stop)
-        for m in (self.course_menu, self.from_menu, self.to_menu, self.add_btn, self.all_btn):
-            m.configure(state="disabled")
+        self.start_btn.set(text="[ стоп ]", command=self.on_stop, color=RED)
         self.engine.busy = True
+        self._controls(False)
         self._render_queue()
-        self.record_sw.configure(state="disabled")
         engine_tasks = [(c, list(range(a, b + 1))) for c, a, b in tasks]
-        record = bool(self.record_var.get())
+        record = self.record_sw.get()
         save_queue(engine_tasks, record)
         self.engine.submit(self.engine.run_queue(engine_tasks, record=record))
 
     def on_stop(self):
         lr.CANCEL.set()
-        self.start_btn.configure(text="[ стоп… ]", state="disabled")
+        self.start_btn.set(text="[ стоп… ]")
+        self.start_btn.enable(False)
 
     def open_folder(self):
         lr.OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -928,23 +1097,31 @@ class App(ctk.CTk):
         done.wait()
         return result.get("value")
 
-    def _credentials_dialog(self, result, done):
-        win = ctk.CTkToplevel(self)
-        win.title("вход")
-        win.geometry("330x240")
-        win.configure(fg_color=BG)
+    def _toplevel(self, title: str):
+        win = tk.Toplevel(self, bg=BG)
+        win.title(title)
+        win.resizable(False, False)
         win.transient(self)
+        set_icon(win)
+        dark_titlebar(win)
+        return win
+
+    def _credentials_dialog(self, result, done):
+        win = self._toplevel("вход")
         win.grab_set()
-        ctk.CTkLabel(win, text="░▒▓ вход kbtu ▓▒░", font=ctk.CTkFont(FONT, 15, "bold"), text_color=ACCENT).pack(
-            pady=(18, 10))
-        entry = dict(width=260, height=32, fg_color=CARD_2, border_width=1, border_color=LINE, corner_radius=4,
-                     font=self.f_body, text_color=TEXT)
-        u = ctk.CTkEntry(win, placeholder_text="логин", **entry)
-        u.pack(pady=4)
-        p = ctk.CTkEntry(win, placeholder_text="пароль", show="•", **entry)
-        p.pack(pady=4)
-        ctk.CTkLabel(win, text="сохранится только на этом компьютере", font=self.f_small,
-                     text_color=MUTED).pack()
+        pad = int(22 * self.k)
+        tk.Label(win, text="░▒▓ вход kbtu ▓▒░", font=self.ft, bg=BG, fg=ACCENT).pack(padx=pad, pady=(pad, 10))
+        entries = []
+        for caption, show in (("логин ", ""), ("пароль", "•")):
+            row = tk.Frame(win, bg=BG)
+            row.pack(fill="x", padx=pad, pady=2)
+            tk.Label(row, text=f"> {caption} ", font=self.f, bg=BG, fg=MUTED).pack(side="left")
+            e = tk.Entry(row, show=show, font=self.f, bg=CARD_2, fg=TEXT, insertbackground=ACCENT, relief="flat",
+                         highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT, width=24)
+            e.pack(side="left", ipady=int(3 * self.k))
+            entries.append(e)
+        u, p = entries
+        tk.Label(win, text="хранится только на этом компьютере", font=self.fs, bg=BG, fg=MUTED).pack(pady=(6, 0))
 
         def finish(ok):
             if ok and u.get().strip() and p.get():
@@ -952,12 +1129,14 @@ class App(ctk.CTk):
             win.destroy()
             done.set()
 
-        self._button(win, "[ войти ]", lambda: finish(True), primary=True, width=260).pack(pady=10)
+        Link(win, "[ войти ]", lambda: finish(True), ACCENT, self.fb).pack(pady=(10, pad))
         win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
         p.bind("<Return>", lambda _e: finish(True))
         u.focus_set()
 
     def _on_key(self, e):
+        if isinstance(e.widget, tk.Entry):
+            return
         key = {"Cyrillic_i": "b", "Cyrillic_I": "b", "Cyrillic_ef": "a", "Cyrillic_EF": "a"}.get(e.keysym, e.keysym)
         self._keys = (self._keys + [key if len(key) > 1 else key.lower()])[-len(KONAMI):]
         if self._keys == KONAMI:
@@ -966,31 +1145,30 @@ class App(ctk.CTk):
 
     def _glitch_mode(self, frame: int = 0):
         if frame < 14:
-            self.title_lbl.configure(text=glitch(TITLE, 0.7), text_color=random.choice(NEON))
+            self.title_lbl.configure(text=glitch(TITLE, 0.7), fg=random.choice(NEON))
             self.after(70, self._glitch_mode, frame + 1)
             return
         self._glitched = not self._glitched
         if not self._glitched:
             self.player.stop()
-            self.title_lbl.configure(text=TITLE, text_color=ACCENT)
-            self.bar.configure(progress_color=CYAN)
-            self.log_lbl.configure(text="", text_color=MUTED)
+            self.title_lbl.configure(text=TITLE, fg=ACCENT)
+            self.bar_lbl.configure(fg=CYAN)
+            self.log("♪ ░ тишина", "muted")
             return
-        self.title_lbl.configure(text=glitch(TITLE, 0.3), text_color=GREEN)
-        self.bar.configure(progress_color=ACCENT)
+        self.title_lbl.configure(text=glitch(TITLE, 0.3), fg=GREEN)
+        self.bar_lbl.configure(fg=ACCENT)
         how = self.player.play()
-        msg = {"file": "♪ now playing: KUDOKUSHI — bedroom  ░▒▓",
-               "browser": "♪ KUDOKUSHI — bedroom → браузер · кинь bedroom.mp3 рядом с программой",
-               "error": "♪ bedroom не включился ░"}[how]
-        self.log_lbl.configure(text=msg, text_color=ACCENT)
+        self.log({"file": "♪ now playing: KUDOKUSHI — bedroom  ░▒▓",
+                  "browser": "♪ KUDOKUSHI — bedroom → браузер · кинь bedroom.mp3 рядом с программой",
+                  "error": "♪ bedroom не включился ░"}[how], "accent")
 
     def _ambient(self, frames: int = 0):
         if frames:
-            self.title_lbl.configure(text=glitch(TITLE, 0.5), text_color=random.choice(NEON))
+            self.title_lbl.configure(text=glitch(TITLE, 0.5), fg=random.choice(NEON))
             self.after(60, self._ambient, frames - 1)
             return
         self.title_lbl.configure(text=glitch(TITLE, 0.3) if self._glitched else TITLE,
-                                 text_color=GREEN if self._glitched else ACCENT)
+                                 fg=GREEN if self._glitched else ACCENT)
         self.after(random.randint(4000, 11000), self._ambient, random.randint(2, 4))
 
     def _on_title_click(self, _e=None):
@@ -999,32 +1177,28 @@ class App(ctk.CTk):
         if len(self._clicks) < 7:
             return
         self._clicks = []
-        win = ctk.CTkToplevel(self)
-        win.title(glitch("about", 0.6))
-        win.configure(fg_color=BG)
-        win.resizable(False, False)
-        win.transient(self)
-        lbl = ctk.CTkLabel(win, text=ABOUT, font=ctk.CTkFont(FONT, 13), text_color=NEON[0], justify="left")
-        lbl.pack(padx=24, pady=18)
+        win = self._toplevel(glitch("about", 0.6))
+        lbl = tk.Label(win, text=ABOUT, font=self.f, bg=BG, fg=NEON[0], justify="left")
+        lbl.pack(padx=int(24 * self.k), pady=int(18 * self.k))
 
-        def flicker(n=0):
+        def flicker():
             if not win.winfo_exists():
                 return
-            lbl.configure(text_color=random.choice(NEON))
-            win.after(random.choice((90, 160, 600, 1200)), flicker, n + 1)
+            lbl.configure(fg=random.choice(NEON))
+            win.after(random.choice((90, 160, 600, 1200)), flicker)
         flicker()
 
     def _night_check(self):
         stamp = time.strftime("%Y-%m-%d %H:%M")
         if stamp.endswith("03:33") and self._night_seen != stamp:
             self._night_seen = stamp
-            self.log_lbl.configure(text=glitch("03:33 ░ спи. лекции смотрят себя сами ░", 0.15), text_color=CYAN)
+            self.log(glitch("03:33 ░ спи. лекции смотрят себя сами ░", 0.15), "cyan")
         self.after(20000, self._night_check)
 
     def on_close(self):
         lr.CANCEL.set()
         self.player.stop()
-        self.status_lbl.configure(text="● закрываю…", text_color=MUTED)
+        self.status_lbl.configure(text="● закрываю…", fg=MUTED)
         self.update()
         try:
             self.engine.submit(self.engine.shutdown()).result(timeout=10)

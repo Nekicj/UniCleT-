@@ -33,15 +33,17 @@ jobs:
       - name: deps
         run: |
           python -m pip install --upgrade pip
-          python -m pip install playwright keyring customtkinter pyinstaller pillow
+          python -m pip install playwright keyring pyinstaller pillow
 
       - name: build
         run: |
           MODE="--onefile"
+          SEP=":"
+          if [ "$RUNNER_OS" = "Windows" ]; then SEP=";"; fi
           if [ "$RUNNER_OS" = "macOS" ]; then MODE="--onedir"; fi
           python -m PyInstaller --noconfirm $MODE --windowed \
             --name UniNetAutoWatcher --icon icon.ico \
-            --collect-data customtkinter \
+            --add-data "icon.ico${SEP}." \
             --exclude-module numpy --exclude-module soundcard \
             gui.py
 
